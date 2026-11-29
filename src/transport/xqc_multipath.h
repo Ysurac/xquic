@@ -143,7 +143,10 @@ struct xqc_path_ctx_s {
     /* Path_state */
     xqc_path_state_t    path_state;
     unsigned char       path_challenge_data[XQC_PATH_CHALLENGE_DATA_LEN];
-    /* PATH_CHALLENGE frames sent again after an unanswered one was acked */
+    /*
+     * PATH_CHALLENGE frames sent with a new payload after the first one:
+     * again after an unanswered one was acked, or for the path MTU
+     */
     uint32_t            path_challenge_resends;
     /* payloads of the last PATH_CHALLENGE frames before the current one */
     unsigned char       path_challenge_prev[XQC_PATH_CHALLENGE_PREV_N]
@@ -194,6 +197,12 @@ struct xqc_path_ctx_s {
     /* PTMUD */
     size_t              curr_pkt_out_size;
     size_t              path_max_pkt_out_size;
+    /*
+     * RFC 9000 Section 8.2.1: a PATH_CHALLENGE of the path went out in a
+     * datagram smaller than 1200 bytes, so its validation leaves the path
+     * MTU to validate
+     */
+    xqc_bool_t          path_challenge_unpadded;
 
     /* 
      * Record pkt receive timestamp info. Null if local 
