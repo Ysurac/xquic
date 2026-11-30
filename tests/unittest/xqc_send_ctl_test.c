@@ -1738,6 +1738,89 @@ xqc_test_pc_example(xqc_path_ctx_t *path, xqc_usec_t ack_ms,
 
 
 /*
+ * Packets 2 and 3, sent 990 ms apart, are lost by the time threshold when
+ * packet 4, sent at 1100 ms, is acknowledged at 1110 ms: persistent
+ * congestion. same_path decides whether the ACK gives an RTT sample.
+ */
+static void
+xqc_test_pc_lost_then_ack_4(xqc_path_ctx_t *path, xqc_bool_t same_path)
+{
+    xqc_connection_t *conn = path->parent_conn;
+    xqc_pktno_range_t ack_1[] = {{.low = 1, .high = 1}};
+    xqc_pktno_range_t ack_4[] = {{.low = 4, .high = 4}};
+    xqc_ack_info_t ack_info;
+
+    xqc_test_pc_setup(path);
+    CU_ASSERT_FATAL(conn->conn_settings.initial_rtt != 10000);
+
+    xqc_test_pc_send(path, 1, 0);
+    xqc_test_pc_ack(path, 12, ack_1, 1);
+    xqc_test_pc_send(path, 2, 10);
+    xqc_test_pc_send(path, 3, 1000);
+    xqc_test_pc_send(path, 4, 1100);
+
+    memset(&ack_info, 0, sizeof(ack_info));
+    ack_info.pns = XQC_PNS_APP_DATA;
+    ack_info.path_id = path->path_id;
+    ack_info.n_ranges = 1;
+    memcpy(ack_info.ranges, ack_4, sizeof(ack_4));
+    ack_info.largest_acked = 4;
+    CU_ASSERT_EQUAL(xqc_send_ctl_on_ack_received(path->path_send_ctl,
+                        path->path_pn_ctl, conn->conn_send_queue, &ack_info,
+                        xqc_test_pc_ms(1110), same_path),
+                    XQC_OK);
+
+    /* persistent congestion collapsed the window */
+    CU_ASSERT_EQUAL(path->path_send_ctl->ctl_max_bytes_in_flight, 0);
+}
+
+
+/*
+ * RFC 9002 5.2: the ACK that establishes persistent congestion also gives
+ * an RTT sample on the path; the estimator starts again from that sample,
+ * not from the initial RTT.
+ */
+void
+xqc_test_send_ctl_pc_keeps_rtt_sample_of_the_ack(void)
+{
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_FATAL(conn != NULL);
+    xqc_send_ctl_t *send_ctl = conn->conn_initial_path->path_send_ctl;
+
+    xqc_test_pc_lost_then_ack_4(conn->conn_initial_path, XQC_TRUE);
+
+    /* the 10 ms sample of this ACK */
+    CU_ASSERT(send_ctl->ctl_first_rtt_sample_time != 0);
+    CU_ASSERT_EQUAL(send_ctl->ctl_srtt, 10000);
+    CU_ASSERT_EQUAL(send_ctl->ctl_minrtt, 10000);
+    CU_ASSERT_EQUAL(send_ctl->ctl_rttvar, 5000);
+
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/*
+ * The same ACK on another path gives no RTT sample: nothing is seeded, and
+ * the path keeps the initial RTT until one of its packets is acknowledged.
+ */
+void
+xqc_test_send_ctl_pc_without_rtt_sample_keeps_initial_rtt(void)
+{
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_FATAL(conn != NULL);
+    xqc_send_ctl_t *send_ctl = conn->conn_initial_path->path_send_ctl;
+
+    xqc_test_pc_lost_then_ack_4(conn->conn_initial_path, XQC_FALSE);
+
+    CU_ASSERT_EQUAL(send_ctl->ctl_first_rtt_sample_time, 0);
+    CU_ASSERT_EQUAL(send_ctl->ctl_srtt, conn->conn_settings.initial_rtt);
+    CU_ASSERT_EQUAL(send_ctl->ctl_minrtt, XQC_MAX_UINT32_VALUE);
+
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/*
  * Happy path, as in RFC 9002 7.6.3: packets 2 to 8, sent over 70 ms, are
  * declared lost by the ACK of packet 9, with none acknowledged in between.
  * The ACK comes 2 ms after packet 9 was sent: the time since packet 8 was

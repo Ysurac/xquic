@@ -935,6 +935,10 @@ main(int argc, char *argv[])
         /* RFC 9002 7.6.2: persistent congestion from the lost packets */
         || !CU_add_test(pSuite, "xqc_test_send_ctl_pc_rfc9002_example",
                         xqc_test_send_ctl_pc_rfc9002_example)
+        || !CU_add_test(pSuite, "xqc_test_send_ctl_pc_keeps_rtt_sample_of_the_ack",
+                        xqc_test_send_ctl_pc_keeps_rtt_sample_of_the_ack)
+        || !CU_add_test(pSuite, "xqc_test_send_ctl_pc_without_rtt_sample_keeps_initial_rtt",
+                        xqc_test_send_ctl_pc_without_rtt_sample_keeps_initial_rtt)
         || !CU_add_test(pSuite, "xqc_test_send_ctl_pc_acked_in_between",
                         xqc_test_send_ctl_pc_acked_in_between)
         || !CU_add_test(pSuite,

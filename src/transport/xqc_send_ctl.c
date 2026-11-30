@@ -1069,13 +1069,17 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
 
     send_ctl->ctl_progress_time = ack_recv_time;
 
+    xqc_usec_t rtt_sample = 0;
     if (update_largest_ack && has_ack_eliciting && ack_on_same_path) {
         if (!ignore_rtt) {
             xqc_usec_t sent_time = send_ctl->ctl_largest_acked_sent_time[pns];
             xqc_usec_t latest_rtt = ack_recv_time - sent_time;
             /* 更新rtt */
-            xqc_send_ctl_update_rtt(send_ctl, &latest_rtt, ack_info->ack_delay,
-                                    ack_recv_time);
+            if (xqc_send_ctl_update_rtt(send_ctl, &latest_rtt, ack_info->ack_delay,
+                                        ack_recv_time))
+            {
+                rtt_sample = ack_recv_time - sent_time;
+            }
 
         } else {
             xqc_log(conn->log, XQC_LOG_DEBUG, "|ignore_rtt:%ui|", ack_recv_time - send_ctl->ctl_largest_acked_sent_time[pns]);
@@ -1093,6 +1097,19 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
 
     /* DetectAndRemoveLostPackets + OnPacketsLost */
     xqc_send_ctl_detect_lost(send_ctl, send_queue, pns, ack_recv_time);
+
+    /*
+     * RFC 9002 5.2: after persistent congestion, min_rtt is set to the
+     * newest RTT sample. detect_lost() above reset the estimator, which
+     * dropped the sample this ACK just gave; seed it again from that
+     * sample. Otherwise the path reads the initial RTT until another of
+     * its packets is acked, and a scheduler ranking paths by RTT may never
+     * send it one.
+     */
+    if (rtt_sample != 0 && send_ctl->ctl_first_rtt_sample_time == 0) {
+        xqc_send_ctl_update_rtt(send_ctl, &rtt_sample, ack_info->ack_delay,
+                                ack_recv_time);
+    }
 
     // 更新recv record
     if (need_del_record) {
@@ -1247,7 +1264,7 @@ xqc_send_ctl_latest_rtt_tracking(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rt
 /**
  * UpdateRtt
  */
-void
+xqc_bool_t
 xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt,
     xqc_usec_t ack_delay, xqc_usec_t ack_recv_time)
 {
@@ -1280,7 +1297,7 @@ xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt,
         xqc_log(conn->log, XQC_LOG_DEBUG,
                 "|ignore rtt sample|latest_rtt:%ui|minrtt:%ui|ack_delay:%ui|",
                 *latest_rtt, send_ctl->ctl_minrtt, ack_delay);
-        return;
+        return XQC_FALSE;
     }
 
     send_ctl->ctl_latest_rtt = *latest_rtt;
@@ -1336,6 +1353,7 @@ xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt,
     xqc_conn_log(send_ctl->ctl_conn, XQC_LOG_DEBUG,
                  "|after update rtt|conn:%p|srtt:%ui|rttvar:%ui|minrtt:%ui|latest_rtt:%ui|ack_delay:%ui|",
                  send_ctl->ctl_conn, send_ctl->ctl_srtt, send_ctl->ctl_rttvar, send_ctl->ctl_minrtt, *latest_rtt, ack_delay);
+    return XQC_TRUE;
 }
 
 void

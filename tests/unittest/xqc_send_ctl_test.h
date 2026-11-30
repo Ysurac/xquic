@@ -86,6 +86,8 @@ void xqc_test_send_ctl_persistent_congestion_rtt_reseeds_from_new_sample(void);
 void xqc_test_send_ctl_key_phase_acked_by_sent_packet_only(void);
 void xqc_test_send_ctl_single_loss_does_not_reset_rtt(void);
 void xqc_test_send_ctl_persistent_congestion_no_rtt_sample_early_return(void);
+void xqc_test_send_ctl_pc_keeps_rtt_sample_of_the_ack(void);
+void xqc_test_send_ctl_pc_without_rtt_sample_keeps_initial_rtt(void);
 
 /*
  * RFC 9002 7.6.2: persistent congestion takes two lost ack-eliciting
