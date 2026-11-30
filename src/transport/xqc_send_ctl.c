@@ -200,6 +200,7 @@ xqc_send_ctl_destroy(xqc_send_ctl_t *send_ctl)
     for (xqc_pkt_num_space_t pns = 0; pns < XQC_PNS_N; ++pns) {
         send_ctl->ctl_bytes_ack_eliciting_inflight[pns] = 0;
     }
+    send_ctl->ctl_bytes_pmtud_probe_inflight = 0;
 
     send_ctl->ctl_bytes_in_flight = 0;
 }
@@ -618,9 +619,19 @@ xqc_send_ctl_increase_inflight(xqc_connection_t *conn, xqc_packet_out_t *packet_
     xqc_send_ctl_t *send_ctl = path->path_send_ctl;
     if (!(packet_out->po_flag & XQC_POF_IN_FLIGHT) && XQC_CAN_IN_FLIGHT(packet_out->po_frame_types)) {
         if (XQC_IS_ACK_ELICITING(packet_out->po_frame_types)) {
+            /* a PMTUD probe arms no loss detection timer: the wait for an
+             * ACK that xqc_send_ctl_get_effective_pto_count() measures
+             * starts with the first other packet in flight */
             if (packet_out->po_pkt.pkt_pns == XQC_PNS_APP_DATA
-                && send_ctl->ctl_bytes_ack_eliciting_inflight[XQC_PNS_APP_DATA]
-                   == 0)
+                && (packet_out->po_flag & XQC_POF_PMTUD_PROBING))
+            {
+                send_ctl->ctl_bytes_pmtud_probe_inflight +=
+                    packet_out->po_used_size;
+
+            } else if (packet_out->po_pkt.pkt_pns == XQC_PNS_APP_DATA
+                       && send_ctl->ctl_bytes_ack_eliciting_inflight[
+                              XQC_PNS_APP_DATA]
+                          <= send_ctl->ctl_bytes_pmtud_probe_inflight)
             {
                 send_ctl->ctl_progress_time = packet_out->po_sent_time
                                               ? packet_out->po_sent_time
@@ -645,6 +656,14 @@ xqc_send_ctl_decrease_inflight(xqc_connection_t *conn, xqc_packet_out_t *packet_
     xqc_send_ctl_t *send_ctl = path->path_send_ctl;
     if (packet_out->po_flag & XQC_POF_IN_FLIGHT) {
         if (XQC_IS_ACK_ELICITING(packet_out->po_frame_types)) {
+            if (packet_out->po_pkt.pkt_pns == XQC_PNS_APP_DATA
+                && (packet_out->po_flag & XQC_POF_PMTUD_PROBING))
+            {
+                send_ctl->ctl_bytes_pmtud_probe_inflight =
+                    xqc_uint32_bounded_subtract(
+                        send_ctl->ctl_bytes_pmtud_probe_inflight,
+                        packet_out->po_used_size);
+            }
             send_ctl->ctl_bytes_ack_eliciting_inflight[packet_out->po_pkt.pkt_pns] = xqc_uint32_bounded_subtract(send_ctl->ctl_bytes_ack_eliciting_inflight[packet_out->po_pkt.pkt_pns], packet_out->po_used_size);
             send_ctl->ctl_bytes_in_flight = xqc_uint32_bounded_subtract(send_ctl->ctl_bytes_in_flight, packet_out->po_used_size);
             packet_out->po_flag &= ~XQC_POF_IN_FLIGHT;

@@ -102,8 +102,8 @@ typedef struct xqc_send_ctl_s {
     xqc_usec_t                  ctl_last_inflight_pkt_sent_time;
     xqc_usec_t                  ctl_time_of_last_sent_ack_eliciting_packet[XQC_PNS_N];
     /* for xqc_send_ctl_get_effective_pto_count(): the last progress on the
-     * path, when its application data bytes in flight became non-zero or an
-     * ACK acknowledged a packet sent on it */
+     * path, when its application data bytes in flight, PMTUD probes aside,
+     * became non-zero or an ACK acknowledged a packet sent on it */
     xqc_usec_t                  ctl_progress_time;
     xqc_packet_number_t         ctl_last_sent_ack_eliciting_packet_number[XQC_PNS_N];
     xqc_usec_t                  ctl_srtt,
@@ -166,6 +166,9 @@ typedef struct xqc_send_ctl_s {
 
     unsigned                    ctl_bytes_in_flight;
     uint32_t                    ctl_bytes_ack_eliciting_inflight[XQC_PNS_N];
+    /* the application data bytes of the PMTUD probes among them, which arm
+     * no loss detection timer */
+    uint32_t                    ctl_bytes_pmtud_probe_inflight;
     unsigned                    ctl_prior_bytes_in_flight;
 
     uint64_t                    ctl_bytes_send;
@@ -231,7 +234,10 @@ unsigned xqc_send_ctl_count_hidden_ptos(xqc_send_ctl_t *send_ctl);
  * ctl_pto_count if that is larger. Path schedulers compare this, not
  * ctl_pto_count, with their thresholds, for every path and every packet, so
  * the common case (nothing in flight, or progress within the last PTO
- * before the last send) is decided inline.
+ * before the last send) is decided inline. A PMTUD probe arms no loss
+ * detection timer (xqc_send_ctl_on_packet_sent), so with only probes in
+ * flight no expiry is hidden: on an idle path, probes too large for it stay
+ * in flight until a later packet is acknowledged.
  */
 static inline unsigned
 xqc_send_ctl_get_effective_pto_count(xqc_send_ctl_t *send_ctl)
@@ -239,7 +245,8 @@ xqc_send_ctl_get_effective_pto_count(xqc_send_ctl_t *send_ctl)
     xqc_usec_t last_sent =
         send_ctl->ctl_time_of_last_sent_ack_eliciting_packet[XQC_PNS_APP_DATA];
 
-    if (send_ctl->ctl_bytes_ack_eliciting_inflight[XQC_PNS_APP_DATA] == 0
+    if (send_ctl->ctl_bytes_ack_eliciting_inflight[XQC_PNS_APP_DATA]
+        <= send_ctl->ctl_bytes_pmtud_probe_inflight
         || last_sent < send_ctl->ctl_progress_time
                        + xqc_send_ctl_calc_pto(send_ctl))
     {

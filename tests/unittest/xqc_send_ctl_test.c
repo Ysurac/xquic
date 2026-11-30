@@ -2463,6 +2463,156 @@ xqc_test_effective_pto_count_bounds(void)
 
 
 /*
+ * PMTUD probes (RFC 9000 Section 14.4) that are larger than the path
+ * carries are lost, and only an ACK of a later packet declares them lost,
+ * so on an idle path they stay in flight. They arm no loss detection timer
+ * (xqc_send_ctl_on_packet_sent), so unlike the sends above they hide no
+ * PTO expiry. The packets go through xqc_send_ctl_on_packet_sent at the
+ * time of a fake clock, which the loss detection timer reads too.
+ */
+#define XQC_TEST_PROBE_PTO_T0   10000000
+
+static xqc_usec_t xqc_test_probe_pto_now;
+
+static xqc_usec_t
+xqc_test_probe_pto_clock(void)
+{
+    return xqc_test_probe_pto_now;
+}
+
+
+/* a packet sent on the path at t: a PMTUD probe, or a PING */
+static void
+xqc_test_probe_pto_send(xqc_connection_t *conn, xqc_packet_number_t pkt_num,
+    xqc_usec_t t, xqc_bool_t probe)
+{
+    xqc_path_ctx_t *path = conn->conn_initial_path;
+    xqc_send_queue_t *sq = conn->conn_send_queue;
+    xqc_packet_out_t *po = xqc_packet_out_get(sq);
+
+    CU_ASSERT_FATAL(po != NULL);
+    po->po_pkt.pkt_type = XQC_PTYPE_SHORT_HEADER;
+    po->po_pkt.pkt_pns  = XQC_PNS_APP_DATA;
+    po->po_pkt.pkt_num  = pkt_num;
+    po->po_path_id      = path->path_id;
+    po->po_sent_time    = t;
+    po->po_frame_types  = XQC_FRAME_BIT_PING;
+    po->po_used_size    = 100;
+    if (probe) {
+        po->po_frame_types |= XQC_FRAME_BIT_PADDING;
+        po->po_flag |= XQC_POF_PMTUD_PROBING;
+        po->po_used_size = 1416;
+    }
+
+    xqc_test_probe_pto_now = t;
+    xqc_send_ctl_on_packet_sent(path->path_send_ctl, path->path_pn_ctl, po, t);
+    xqc_send_queue_insert_unacked(po,
+        &sq->sndq_unacked_packets[XQC_PNS_APP_DATA], sq);
+}
+
+
+/*
+ * Happy path: on an idle path the PMTUD search sends a probe a second, each
+ * one too large for the path, and nothing else. The last of four goes out
+ * 3 s, 75 PTOs, after the first, with all of them in flight and none
+ * acknowledged, but no loss detection timer ran: the effective PTO count
+ * stays ctl_pto_count, 0, and the path keeps its class.
+ */
+void
+xqc_test_effective_pto_count_pmtud_probes_idle(void)
+{
+    xqc_timestamp_pt saved_clock = xqc_monotonic_timestamp;
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_FATAL(conn != NULL);
+    CU_ASSERT_FATAL(conn->conn_initial_path != NULL);
+
+    xqc_path_ctx_t *path = conn->conn_initial_path;
+    xqc_send_ctl_t *send_ctl = path->path_send_ctl;
+    CU_ASSERT_FATAL(xqc_test_effective_pto_setup(conn) == 40000);
+    path->app_path_status = XQC_APP_PATH_STATUS_AVAILABLE;
+    xqc_monotonic_timestamp = xqc_test_probe_pto_clock;
+
+    for (int i = 0; i < 4; i++) {
+        xqc_test_probe_pto_send(conn, 10 + i,
+                                XQC_TEST_PROBE_PTO_T0 + i * 1000000, XQC_TRUE);
+    }
+
+    /* in flight, as RFC 9000 Section 14.4 has them consume the window */
+    CU_ASSERT_EQUAL(send_ctl->ctl_bytes_ack_eliciting_inflight[
+                        XQC_PNS_APP_DATA], 4 * 1416);
+    CU_ASSERT_EQUAL(send_ctl->ctl_pto_count, 0);
+    CU_ASSERT_EQUAL(xqc_send_ctl_get_effective_pto_count(send_ctl), 0);
+    CU_ASSERT(xqc_path_get_perf_class(path) != XQC_PATH_CLASS_AVAILABLE_LOW);
+
+    xqc_monotonic_timestamp = saved_clock;
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/*
+ * Abnormal path: the path stops delivering while PMTUD probes sent long
+ * before are still in flight. The packets sent after them run the loss
+ * detection timer, and the expiries they hide count from the first of
+ * them, as on a path without probes: none at once, two after 6.5 PTOs and
+ * the third at 7, which demotes the path while ctl_pto_count is still 0.
+ * The ACK of the packets restores it.
+ */
+void
+xqc_test_effective_pto_count_silent_path_after_probes(void)
+{
+    xqc_timestamp_pt saved_clock = xqc_monotonic_timestamp;
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_FATAL(conn != NULL);
+    CU_ASSERT_FATAL(conn->conn_initial_path != NULL);
+
+    xqc_path_ctx_t *path = conn->conn_initial_path;
+    xqc_send_ctl_t *send_ctl = path->path_send_ctl;
+    xqc_usec_t pto = xqc_test_effective_pto_setup(conn);
+    CU_ASSERT_FATAL(pto == 40000);
+    xqc_monotonic_timestamp = xqc_test_probe_pto_clock;
+
+    for (int i = 0; i < 3; i++) {
+        xqc_test_probe_pto_send(conn, 10 + i,
+                                XQC_TEST_PROBE_PTO_T0 + i * 1000000, XQC_TRUE);
+    }
+
+    xqc_usec_t first = XQC_TEST_PROBE_PTO_T0 + 2500000;
+    xqc_test_probe_pto_send(conn, 13, first, XQC_FALSE);
+    CU_ASSERT_EQUAL(xqc_send_ctl_get_effective_pto_count(send_ctl), 0);
+
+    xqc_packet_number_t pn = 14;
+    for (int i = 1; i <= 13; i++) {
+        xqc_test_probe_pto_send(conn, pn++, first + i * pto / 2, XQC_FALSE);
+    }
+    CU_ASSERT_EQUAL(xqc_send_ctl_get_effective_pto_count(send_ctl), 2);
+
+    xqc_test_probe_pto_send(conn, pn, first + 7 * pto, XQC_FALSE);
+    CU_ASSERT_EQUAL(send_ctl->ctl_pto_count, 0);
+    CU_ASSERT_EQUAL(xqc_send_ctl_get_effective_pto_count(send_ctl), 3);
+
+    /* the peer acknowledges the packets, which leaves the probes lost */
+    xqc_ack_info_t ack_info;
+    memset(&ack_info, 0, sizeof(ack_info));
+    ack_info.pns = XQC_PNS_APP_DATA;
+    ack_info.path_id = path->path_id;
+    ack_info.n_ranges = 1;
+    ack_info.ranges[0].low = 13;
+    ack_info.ranges[0].high = pn;
+    ack_info.largest_acked = pn;
+
+    xqc_test_probe_pto_now = first + 7 * pto + 1000;
+    CU_ASSERT_EQUAL(xqc_send_ctl_on_ack_received(send_ctl, path->path_pn_ctl,
+                        conn->conn_send_queue, &ack_info,
+                        xqc_test_probe_pto_now, XQC_FALSE),
+                    XQC_OK);
+    CU_ASSERT_EQUAL(xqc_send_ctl_get_effective_pto_count(send_ctl), 0);
+
+    xqc_monotonic_timestamp = saved_clock;
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/*
  * RFC 9000 14.4: the loss of a PMTU probe "SHOULD NOT trigger a congestion
  * control reaction" (also RFC 8899 3, item 7). Both tests arm the
  * persistent-congestion state; xqc_test_send_ctl_pc_lost_pmtud_probe

@@ -124,4 +124,13 @@ void xqc_test_send_ctl_lost_packet_cc_reaction(void);
 void xqc_test_effective_pto_count_silent_path(void);
 void xqc_test_effective_pto_count_bounds(void);
 
+/*
+ * PMTUD probes arm no loss detection timer, so they hide no PTO expiry:
+ * with only probes in flight, the effective PTO count is ctl_pto_count,
+ * and the expiries hidden by the packets sent after them count from the
+ * first of those packets.
+ */
+void xqc_test_effective_pto_count_pmtud_probes_idle(void);
+void xqc_test_effective_pto_count_silent_path_after_probes(void);
+
 #endif
