@@ -13,6 +13,12 @@
 void xqc_test_pto_uses_remote_max_ack_delay(void);
 void xqc_test_pto_remote_default_when_unset(void);
 
+/* RFC 9000 Sections 8.1 and 8.2: a new path before its validation */
+void xqc_test_new_path_anti_amplification(void);
+void xqc_test_new_path_anti_amplification_resend(void);
+void xqc_test_new_path_mtu_validation(void);
+void xqc_test_new_path_mtu_challenge_keeps_payload(void);
+
 /* RFC 9000 Section 8.2.4 path-validation timeout behavior. */
 void xqc_test_path_validation_timeout_current_pto_dominates(void);
 void xqc_test_path_validation_timeout_new_path_pto_dominates(void);
@@ -80,6 +86,8 @@ void xqc_test_send_ctl_persistent_congestion_rtt_reseeds_from_new_sample(void);
 void xqc_test_send_ctl_key_phase_acked_by_sent_packet_only(void);
 void xqc_test_send_ctl_single_loss_does_not_reset_rtt(void);
 void xqc_test_send_ctl_persistent_congestion_no_rtt_sample_early_return(void);
+void xqc_test_send_ctl_pc_keeps_rtt_sample_of_the_ack(void);
+void xqc_test_send_ctl_pc_without_rtt_sample_keeps_initial_rtt(void);
 
 /*
  * RFC 9002 7.6.2: persistent congestion takes two lost ack-eliciting
@@ -130,5 +138,14 @@ void xqc_test_recent_loss_min_sent_boundary(void);
  */
 void xqc_test_send_ctl_indirect_ack_or_drop_releases(void);
 void xqc_test_send_ctl_indirect_ack_or_drop_keeps(void);
+
+/*
+ * PMTUD probes arm no loss detection timer, so they hide no PTO expiry:
+ * with only probes in flight, the effective PTO count is ctl_pto_count,
+ * and the expiries hidden by the packets sent after them count from the
+ * first of those packets.
+ */
+void xqc_test_effective_pto_count_pmtud_probes_idle(void);
+void xqc_test_effective_pto_count_silent_path_after_probes(void);
 
 #endif

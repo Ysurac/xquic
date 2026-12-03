@@ -184,6 +184,7 @@ xqc_packet_out_copy(xqc_packet_out_t *dst, xqc_packet_out_t *src)
 
     dst->po_flag &= ~XQC_POF_IN_UNACK_LIST;
     dst->po_flag &= ~XQC_POF_IN_PATH_BUF_LIST;
+    dst->po_flag &= ~XQC_POF_DGRAM_UNSENT;
 
     dst->po_pr = src->po_pr;
 
@@ -1461,6 +1462,9 @@ xqc_write_datagram_frame_to_packet(xqc_connection_t *conn, xqc_pkt_type_t pkt_ty
         conn->zero_rtt_count++;
     }
 
+    packet_out->po_flag |= XQC_POF_DGRAM_UNSENT;
+    conn->conn_send_queue->sndq_dgram_unsent++;
+
     if (qos_level > XQC_DATA_QOS_HIGH) {
         if (qos_level == XQC_DATA_QOS_PROBING) {
             /* must reinject the packet on a different path */
@@ -1580,7 +1584,7 @@ xqc_write_new_conn_id_frame_to_packet(xqc_connection_t *conn, uint64_t retire_pr
     packet_out->po_new_cid_path = XQC_INITIAL_PATH_ID;
 
     xqc_log(conn->log, XQC_LOG_DEBUG, "|gen_new_scid|cid:%s|sr_token:%s|seq_num:%ui",
-            xqc_scid_str(conn->engine, &new_conn_cid), xqc_sr_token_str(conn->engine, new_conn_cid.sr_token),
+            xqc_scid_str(conn->engine, &new_conn_cid), xqc_sr_token_str(conn->engine, sr_token),
             new_conn_cid.cid_seq_num);
 
     xqc_send_queue_move_to_high_pri(&packet_out->po_list, conn->conn_send_queue);
@@ -1956,7 +1960,7 @@ xqc_write_mp_new_conn_id_frame_to_packet(xqc_connection_t *conn, uint64_t retire
     xqc_log(conn->log, XQC_LOG_DEBUG, "|path_id:%ui|cid:%s|sr_token:%s|seq_num:%ui",
             path_id,
             xqc_scid_str(conn->engine, &new_conn_cid), 
-            xqc_sr_token_str(conn->engine, new_conn_cid.sr_token),
+            xqc_sr_token_str(conn->engine, sr_token),
             new_conn_cid.cid_seq_num);
 
     xqc_send_queue_move_to_high_pri(&packet_out->po_list, conn->conn_send_queue);

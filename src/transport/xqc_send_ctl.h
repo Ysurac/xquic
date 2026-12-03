@@ -102,8 +102,8 @@ typedef struct xqc_send_ctl_s {
     xqc_usec_t                  ctl_last_inflight_pkt_sent_time;
     xqc_usec_t                  ctl_time_of_last_sent_ack_eliciting_packet[XQC_PNS_N];
     /* for xqc_send_ctl_get_effective_pto_count(): the last progress on the
-     * path, when its application data bytes in flight became non-zero or an
-     * ACK acknowledged a packet sent on it */
+     * path, when its application data bytes in flight, PMTUD probes aside,
+     * became non-zero or an ACK acknowledged a packet sent on it */
     xqc_usec_t                  ctl_progress_time;
     xqc_packet_number_t         ctl_last_sent_ack_eliciting_packet_number[XQC_PNS_N];
     xqc_usec_t                  ctl_srtt,
@@ -166,6 +166,9 @@ typedef struct xqc_send_ctl_s {
 
     unsigned                    ctl_bytes_in_flight;
     uint32_t                    ctl_bytes_ack_eliciting_inflight[XQC_PNS_N];
+    /* the application data bytes of the PMTUD probes among them, which arm
+     * no loss detection timer */
+    uint32_t                    ctl_bytes_pmtud_probe_inflight;
     unsigned                    ctl_prior_bytes_in_flight;
 
     uint64_t                    ctl_bytes_send;
@@ -231,7 +234,10 @@ unsigned xqc_send_ctl_count_hidden_ptos(xqc_send_ctl_t *send_ctl);
  * ctl_pto_count if that is larger. Path schedulers compare this, not
  * ctl_pto_count, with their thresholds, for every path and every packet, so
  * the common case (nothing in flight, or progress within the last PTO
- * before the last send) is decided inline.
+ * before the last send) is decided inline. A PMTUD probe arms no loss
+ * detection timer (xqc_send_ctl_on_packet_sent), so with only probes in
+ * flight no expiry is hidden: on an idle path, probes too large for it stay
+ * in flight until a later packet is acknowledged.
  */
 static inline unsigned
 xqc_send_ctl_get_effective_pto_count(xqc_send_ctl_t *send_ctl)
@@ -239,7 +245,8 @@ xqc_send_ctl_get_effective_pto_count(xqc_send_ctl_t *send_ctl)
     xqc_usec_t last_sent =
         send_ctl->ctl_time_of_last_sent_ack_eliciting_packet[XQC_PNS_APP_DATA];
 
-    if (send_ctl->ctl_bytes_ack_eliciting_inflight[XQC_PNS_APP_DATA] == 0
+    if (send_ctl->ctl_bytes_ack_eliciting_inflight[XQC_PNS_APP_DATA]
+        <= send_ctl->ctl_bytes_pmtud_probe_inflight
         || last_sent < send_ctl->ctl_progress_time
                        + xqc_send_ctl_calc_pto(send_ctl))
     {
@@ -292,7 +299,7 @@ int xqc_send_ctl_on_ack_received (xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl
 
 void xqc_send_ctl_on_dgram_received(xqc_send_ctl_t *send_ctl, size_t dgram_size);
 
-void xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt,
+xqc_bool_t xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt,
     xqc_usec_t ack_delay, xqc_usec_t ack_recv_time);
 
 void xqc_send_ctl_on_spurious_loss_detected(xqc_send_ctl_t *send_ctl,
@@ -352,6 +359,31 @@ float xqc_send_ctl_get_spurious_loss_rate(xqc_send_ctl_t *send_ctl);
  * @return XQC_FALSE: not at amplification limit, XQC_TRUE: at amplification limit
  */
 xqc_bool_t xqc_send_ctl_check_anti_amplification(xqc_send_ctl_t *send_ctl, size_t send_bytes);
+
+/*
+ * RFC 9000 Section 8: the bytes that may still be sent to an address before
+ * it is validated, limit times the bytes received from it less the bytes
+ * sent to it
+ */
+static inline uint64_t
+xqc_anti_amplification_budget(uint64_t recv_bytes, uint64_t sent_bytes,
+    uint64_t limit)
+{
+    uint64_t allowed = limit != 0 && recv_bytes > XQC_MAX_UINT64_VALUE / limit
+                       ? XQC_MAX_UINT64_VALUE : recv_bytes * limit;
+
+    return sent_bytes < allowed ? allowed - sent_bytes : 0;
+}
+
+/**
+ * whether packet_out may be sent on its path now under the anti-amplification
+ * limit, after the datagrams of pending bytes prepared before it. On a new
+ * path that a server has not validated, it also decides whether a
+ * PATH_CHALLENGE or PATH_RESPONSE datagram is expanded to 1200 bytes, and
+ * takes the padding out of one sent again that is not.
+ */
+xqc_bool_t xqc_send_ctl_amplification_allows(xqc_send_ctl_t *send_ctl,
+    xqc_packet_out_t *packet_out, size_t pending);
 
 void xqc_send_ctl_rearm_ld_timer(xqc_send_ctl_t *send_ctl);
 

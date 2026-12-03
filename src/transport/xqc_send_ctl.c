@@ -207,6 +207,7 @@ xqc_send_ctl_destroy(xqc_send_ctl_t *send_ctl)
     for (xqc_pkt_num_space_t pns = 0; pns < XQC_PNS_N; ++pns) {
         send_ctl->ctl_bytes_ack_eliciting_inflight[pns] = 0;
     }
+    send_ctl->ctl_bytes_pmtud_probe_inflight = 0;
 
     send_ctl->ctl_bytes_in_flight = 0;
 }
@@ -670,9 +671,19 @@ xqc_send_ctl_increase_inflight(xqc_connection_t *conn, xqc_packet_out_t *packet_
     xqc_send_ctl_t *send_ctl = path->path_send_ctl;
     if (!(packet_out->po_flag & XQC_POF_IN_FLIGHT) && XQC_CAN_IN_FLIGHT(packet_out->po_frame_types)) {
         if (XQC_IS_ACK_ELICITING(packet_out->po_frame_types)) {
+            /* a PMTUD probe arms no loss detection timer: the wait for an
+             * ACK that xqc_send_ctl_get_effective_pto_count() measures
+             * starts with the first other packet in flight */
             if (packet_out->po_pkt.pkt_pns == XQC_PNS_APP_DATA
-                && send_ctl->ctl_bytes_ack_eliciting_inflight[XQC_PNS_APP_DATA]
-                   == 0)
+                && (packet_out->po_flag & XQC_POF_PMTUD_PROBING))
+            {
+                send_ctl->ctl_bytes_pmtud_probe_inflight +=
+                    packet_out->po_used_size;
+
+            } else if (packet_out->po_pkt.pkt_pns == XQC_PNS_APP_DATA
+                       && send_ctl->ctl_bytes_ack_eliciting_inflight[
+                              XQC_PNS_APP_DATA]
+                          <= send_ctl->ctl_bytes_pmtud_probe_inflight)
             {
                 send_ctl->ctl_progress_time = packet_out->po_sent_time
                                               ? packet_out->po_sent_time
@@ -697,6 +708,14 @@ xqc_send_ctl_decrease_inflight(xqc_connection_t *conn, xqc_packet_out_t *packet_
     xqc_send_ctl_t *send_ctl = path->path_send_ctl;
     if (packet_out->po_flag & XQC_POF_IN_FLIGHT) {
         if (XQC_IS_ACK_ELICITING(packet_out->po_frame_types)) {
+            if (packet_out->po_pkt.pkt_pns == XQC_PNS_APP_DATA
+                && (packet_out->po_flag & XQC_POF_PMTUD_PROBING))
+            {
+                send_ctl->ctl_bytes_pmtud_probe_inflight =
+                    xqc_uint32_bounded_subtract(
+                        send_ctl->ctl_bytes_pmtud_probe_inflight,
+                        packet_out->po_used_size);
+            }
             send_ctl->ctl_bytes_ack_eliciting_inflight[packet_out->po_pkt.pkt_pns] = xqc_uint32_bounded_subtract(send_ctl->ctl_bytes_ack_eliciting_inflight[packet_out->po_pkt.pkt_pns], packet_out->po_used_size);
             send_ctl->ctl_bytes_in_flight = xqc_uint32_bounded_subtract(send_ctl->ctl_bytes_in_flight, packet_out->po_used_size);
             packet_out->po_flag &= ~XQC_POF_IN_FLIGHT;
@@ -749,6 +768,8 @@ void
 xqc_send_ctl_on_packet_sent(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc_packet_out_t *packet_out, xqc_usec_t now)
 {
     xqc_pkt_num_space_t pns = packet_out->po_pkt.pkt_pns;
+
+    xqc_send_queue_dgram_unsent_done(send_ctl->ctl_conn->conn_send_queue, packet_out);
 
     /* a retransmission copied its original's */
     packet_out->po_acked_below = 0;
@@ -1136,13 +1157,17 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
 
     send_ctl->ctl_progress_time = ack_recv_time;
 
+    xqc_usec_t rtt_sample = 0;
     if (update_largest_ack && has_ack_eliciting && ack_on_same_path) {
         if (!ignore_rtt) {
             xqc_usec_t sent_time = send_ctl->ctl_largest_acked_sent_time[pns];
             xqc_usec_t latest_rtt = ack_recv_time - sent_time;
             /* 更新rtt */
-            xqc_send_ctl_update_rtt(send_ctl, &latest_rtt, ack_info->ack_delay,
-                                    ack_recv_time);
+            if (xqc_send_ctl_update_rtt(send_ctl, &latest_rtt, ack_info->ack_delay,
+                                        ack_recv_time))
+            {
+                rtt_sample = ack_recv_time - sent_time;
+            }
 
         } else {
             xqc_log(conn->log, XQC_LOG_DEBUG, "|ignore_rtt:%ui|", ack_recv_time - send_ctl->ctl_largest_acked_sent_time[pns]);
@@ -1160,6 +1185,19 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
 
     /* DetectAndRemoveLostPackets + OnPacketsLost */
     xqc_send_ctl_detect_lost(send_ctl, send_queue, pns, ack_recv_time);
+
+    /*
+     * RFC 9002 5.2: after persistent congestion, min_rtt is set to the
+     * newest RTT sample. detect_lost() above reset the estimator, which
+     * dropped the sample this ACK just gave; seed it again from that
+     * sample. Otherwise the path reads the initial RTT until another of
+     * its packets is acked, and a scheduler ranking paths by RTT may never
+     * send it one.
+     */
+    if (rtt_sample != 0 && send_ctl->ctl_first_rtt_sample_time == 0) {
+        xqc_send_ctl_update_rtt(send_ctl, &rtt_sample, ack_info->ack_delay,
+                                ack_recv_time);
+    }
 
     // 更新recv record
     if (need_del_record) {
@@ -1314,7 +1352,7 @@ xqc_send_ctl_latest_rtt_tracking(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rt
 /**
  * UpdateRtt
  */
-void
+xqc_bool_t
 xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt,
     xqc_usec_t ack_delay, xqc_usec_t ack_recv_time)
 {
@@ -1347,7 +1385,7 @@ xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt,
         xqc_log(conn->log, XQC_LOG_DEBUG,
                 "|ignore rtt sample|latest_rtt:%ui|minrtt:%ui|ack_delay:%ui|",
                 *latest_rtt, send_ctl->ctl_minrtt, ack_delay);
-        return;
+        return XQC_FALSE;
     }
 
     send_ctl->ctl_latest_rtt = *latest_rtt;
@@ -1403,6 +1441,7 @@ xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt,
     xqc_conn_log(send_ctl->ctl_conn, XQC_LOG_DEBUG,
                  "|after update rtt|conn:%p|srtt:%ui|rttvar:%ui|minrtt:%ui|latest_rtt:%ui|ack_delay:%ui|",
                  send_ctl->ctl_conn, send_ctl->ctl_srtt, send_ctl->ctl_rttvar, send_ctl->ctl_minrtt, *latest_rtt, ack_delay);
+    return XQC_TRUE;
 }
 
 void
@@ -2534,15 +2573,20 @@ xqc_send_ctl_check_anti_amplification(xqc_send_ctl_t *send_ctl, size_t send_byte
     xqc_bool_t limit = XQC_FALSE;
     xqc_bool_t check = XQC_FALSE;
 
-    if (conn->conn_type == XQC_CONN_TYPE_SERVER && send_ctl->ctl_bytes_send > 0) {
+    if (conn->conn_type == XQC_CONN_TYPE_SERVER) {
         if (xqc_path_is_initial_path(path)) {
             /* initial path => Before Address Validation */
-            if (!(conn->conn_flag & XQC_CONN_FLAG_ADDR_VALIDATED)) {
+            if (send_ctl->ctl_bytes_send > 0
+                && !(conn->conn_flag & XQC_CONN_FLAG_ADDR_VALIDATED))
+            {
                 check = XQC_TRUE;
             }
 
         } else {
-            /* multipath => Before Path Active */
+            /*
+             * multipath => Before Path Active, from the first datagram: the
+             * bytes of the datagram that opened the path were received
+             */
             if (path->path_state < XQC_PATH_STATE_ACTIVE) {
                 check = XQC_TRUE;
             }
@@ -2556,6 +2600,75 @@ xqc_send_ctl_check_anti_amplification(xqc_send_ctl_t *send_ctl, size_t send_byte
     }
 
     return limit;
+}
+
+
+/*
+ * RFC 9000 Sections 8.1, 8.2.1 and 8.2.2: until a server validates the peer
+ * address of a new path, it sends to it at most anti_amplification_limit
+ * times the bytes it received from it, the datagram being sent included, and
+ * it expands a datagram with a PATH_CHALLENGE or a PATH_RESPONSE to 1200
+ * bytes only when that stays within the limit, the first time it is sent or
+ * again. The initial path keeps its handshake rules
+ * (xqc_send_ctl_check_anti_amplification()).
+ */
+xqc_bool_t
+xqc_send_ctl_amplification_allows(xqc_send_ctl_t *send_ctl,
+    xqc_packet_out_t *packet_out, size_t pending)
+{
+    xqc_connection_t   *conn = send_ctl->ctl_conn;
+    xqc_path_ctx_t     *path = send_ctl->ctl_path;
+    uint64_t            budget;
+    size_t              size;
+    xqc_bool_t          expand;
+
+    if (conn->conn_type != XQC_CONN_TYPE_SERVER
+        || xqc_path_is_initial_path(path)
+        || path->path_state >= XQC_PATH_STATE_ACTIVE)
+    {
+        return !xqc_send_ctl_check_anti_amplification(send_ctl, pending);
+    }
+
+    budget = xqc_anti_amplification_budget(send_ctl->ctl_bytes_recv,
+                 send_ctl->ctl_bytes_send + pending,
+                 conn->conn_settings.anti_amplification_limit);
+    size = packet_out->po_used_size + XQC_TLS_AEAD_OVERHEAD_MAX_LEN;
+
+    if (packet_out->po_frame_types
+        & (XQC_FRAME_BIT_PATH_CHALLENGE | XQC_FRAME_BIT_PATH_RESPONSE))
+    {
+        expand = budget >= XQC_PACKET_INITIAL_MIN_LENGTH;
+        packet_out->po_flag &= ~(XQC_POF_PATH_MIN_PADDING
+                                 | XQC_POF_NO_PATH_PADDING);
+        packet_out->po_flag |= expand ? XQC_POF_PATH_MIN_PADDING
+                                      : XQC_POF_NO_PATH_PADDING;
+        if (expand) {
+            size = xqc_max(size, XQC_PACKET_INITIAL_MIN_LENGTH);
+
+        } else if (packet_out->po_padding != NULL
+                   && packet_out->po_padding
+                      < packet_out->po_buf + packet_out->po_used_size)
+        {
+            /*
+             * a copy sent again, for a PTO or a loss, of a datagram that was
+             * expanded when it first went out leaves its padding behind
+             */
+            packet_out->po_used_size = packet_out->po_padding
+                                       - packet_out->po_buf;
+            packet_out->po_padding = NULL;
+            packet_out->po_frame_types &= ~XQC_FRAME_BIT_PADDING;
+            size = packet_out->po_used_size + XQC_TLS_AEAD_OVERHEAD_MAX_LEN;
+        }
+
+        /* RFC 9000 Section 8.2.1: the path MTU is to be validated later */
+        if (!expand && size <= budget
+            && (packet_out->po_frame_types & XQC_FRAME_BIT_PATH_CHALLENGE))
+        {
+            path->path_challenge_unpadded = XQC_TRUE;
+        }
+    }
+
+    return size <= budget;
 }
 
 

@@ -72,6 +72,8 @@ void xqc_test_mp21_solo_frame_in_datagram_no_pv(void);
 /* draft-21 §4.7: PATHS_BLOCKED is sent on draft-21 connections only. */
 void xqc_test_mp21_paths_blocked_sent_on_draft21(void);
 void xqc_test_mp21_paths_blocked_not_sent_on_draft10(void);
+void xqc_test_mp21_paths_blocked_not_sent_below_limit(void);
+void xqc_test_mp21_paths_blocked_wakes_conn(void);
 
 /* mp21 L2 M3 — MAX_PATH_ID credit grant gate behaviour. */
 void xqc_test_mp21_max_path_id_grant_disabled_by_default(void);
@@ -80,7 +82,7 @@ void xqc_test_mp21_max_path_id_grant_skipped_at_max(void);
 void xqc_test_mp21_max_path_id_grant_rate_limited(void);
 
 /* PR5 L5b validation hardening — draft-21 §3.1 path-validation MUSTs. */
-void xqc_test_mp21_path_challenge_1200b_validation(void);
+void xqc_test_mp21_path_challenge_small_on_validating_path(void);
 void xqc_test_mp21_path_challenge_small_on_active_path(void);
 
 /* PR6 L5c loss-replay correctness — draft-21 §4.3 ¶12 / §4.6 ¶8 SHOULDs. */

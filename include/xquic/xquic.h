@@ -1516,6 +1516,17 @@ typedef struct xqc_conn_settings_s {
      */
     uint32_t max_stream_unsent_packets;
     /**
+     * Cap on DATAGRAM packets written but not sent yet, checked before a
+     * DATAGRAM write. 0 (default) = no cap. At the cap, the datagram send
+     * calls return -XQC_EAGAIN, and dgram_write_notify is called once half
+     * of them have been sent. Datagrams have no flow control, so without a
+     * cap a sender faster than the paths fills the send queue up to
+     * sndq_packets_used_max, and every later packet waits behind it. Only
+     * DATAGRAM packets count, so stream data waiting behind its own cap
+     * (max_stream_unsent_packets) does not hold datagrams back.
+     */
+    uint32_t max_dgram_unsent_packets;
+    /**
      * Max buffered STREAM frame nodes per stream (reassembly cap, CWE-770
      * mitigation per RFC 9000 §21.7). The cap counts every node the
      * application has not read yet, not only out-of-order ones; adjacent
@@ -1899,24 +1910,15 @@ typedef struct xqc_conn_settings_s {
     uint8_t                     defer_send_flush;
 
     /**
-     * max_stream_unsent_packets for DATAGRAM writes. 0 (default) = no cap.
-     * At the cap, the xqc_datagram_send* calls return -XQC_EAGAIN, and
-     * datagram_write_notify fires once the unsent packets have dropped to
-     * half the cap. Without it, datagrams offered faster than the paths
-     * drain them wait up to sndq_packets_used_max packets, which on a slow
-     * path is a delay of minutes rather than a loss the sender sees.
-     *
-     * ABI: appended like defer_send_flush, with the same caveat: rebuild
-     * every consumer against this header.
-     */
-    uint32_t                    max_dgram_unsent_packets;
-    /**
      * Lowers max_dgram_unsent_packets to what the active paths send in
      * this many milliseconds at their estimated bandwidth, but not below
      * 64 packets. 0 (default) = the packet cap alone. A fixed packet cap
      * is either seconds of delay on a slow path or too short a queue to
      * keep a fast one busy; this keeps the wait about the same on both.
      * Needs max_dgram_unsent_packets.
+     *
+     * ABI: appended like defer_send_flush, with the same caveat: rebuild
+     * every consumer against this header.
      */
     uint32_t                    max_dgram_unsent_delay_ms;
     /* draft-ietf-quic-reliable-stream-reset-09 Section 3; default off. */

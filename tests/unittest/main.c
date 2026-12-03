@@ -71,7 +71,9 @@
 #include "xqc_scheduler_standby_test.h"
 #include "xqc_conn_reapply_test.h"
 #include "xqc_send_ctl_test.h"
+#include "xqc_new_path_test.h"
 #include "xqc_pmtud_test.h"
+#include "xqc_path_outage_test.h"
 #include "xqc_path_requeue_test.h"
 #include "xqc_vn_test.h"
 #include "xqc_frame_type_bit_test.h"
@@ -862,7 +864,9 @@ main(int argc, char *argv[])
         || !CU_add_test(pSuite, "xqc_test_galois_calculation",
                         xqc_test_galois_calculation) ||
         !CU_add_test(pSuite, "xqc_test_fec_scheme", xqc_test_fec_scheme) ||
-        !CU_add_test(pSuite, "xqc_test_fec", xqc_test_fec)
+        !CU_add_test(pSuite, "xqc_test_fec", xqc_test_fec) ||
+        !CU_add_test(pSuite, "xqc_test_fec_repair_frame_past_packet",
+                     xqc_test_fec_repair_frame_past_packet)
 #endif
         || !CU_add_test(pSuite, "xqc_test_ack_with_timestamp", xqc_test_ack_with_timestamp)
         || !CU_add_test(pSuite, "xqc_test_pto_uses_remote_max_ack_delay",
@@ -877,6 +881,24 @@ main(int argc, char *argv[])
                         "xqc_test_path_validation_timeout_"
                         "new_path_pto_dominates",
                         xqc_test_path_validation_timeout_new_path_pto_dominates)
+        || !CU_add_test(pSuite, "xqc_test_new_path_anti_amplification",
+                        xqc_test_new_path_anti_amplification)
+        || !CU_add_test(pSuite,
+                        "xqc_test_new_path_anti_amplification_resend",
+                        xqc_test_new_path_anti_amplification_resend)
+        || !CU_add_test(pSuite, "xqc_test_new_path_mtu_validation",
+                        xqc_test_new_path_mtu_validation)
+        || !CU_add_test(pSuite,
+                        "xqc_test_new_path_mtu_challenge_keeps_payload",
+                        xqc_test_new_path_mtu_challenge_keeps_payload)
+        || !CU_add_test(pSuite, "xqc_test_new_path_validated_by_both_ends",
+                        xqc_test_new_path_validated_by_both_ends)
+        || !CU_add_test(pSuite,
+                        "xqc_test_new_path_challenge_resent_unexpanded",
+                        xqc_test_new_path_challenge_resent_unexpanded)
+        || !CU_add_test(pSuite,
+                        "xqc_test_new_path_small_challenge_while_validating",
+                        xqc_test_new_path_small_challenge_while_validating)
         || !CU_add_test(pSuite,
                         "xqc_test_path_validation_timer_not_extended_by_packet",
                         xqc_test_path_validation_timer_not_extended_by_packet)
@@ -923,6 +945,10 @@ main(int argc, char *argv[])
         /* RFC 9002 7.6.2: persistent congestion from the lost packets */
         || !CU_add_test(pSuite, "xqc_test_send_ctl_pc_rfc9002_example",
                         xqc_test_send_ctl_pc_rfc9002_example)
+        || !CU_add_test(pSuite, "xqc_test_send_ctl_pc_keeps_rtt_sample_of_the_ack",
+                        xqc_test_send_ctl_pc_keeps_rtt_sample_of_the_ack)
+        || !CU_add_test(pSuite, "xqc_test_send_ctl_pc_without_rtt_sample_keeps_initial_rtt",
+                        xqc_test_send_ctl_pc_without_rtt_sample_keeps_initial_rtt)
         || !CU_add_test(pSuite, "xqc_test_send_ctl_pc_acked_in_between",
                         xqc_test_send_ctl_pc_acked_in_between)
         || !CU_add_test(pSuite,
@@ -1021,6 +1047,8 @@ main(int argc, char *argv[])
                         xqc_test_pmtud_no_ack_into_packet_above_path_size)
         || !CU_add_test(pSuite, "xqc_test_pmtud_pto_copy_fits_path_size",
                         xqc_test_pmtud_pto_copy_fits_path_size)
+        || !CU_add_test(pSuite, "xqc_test_wlb_evicted_paths_probed_with_ping",
+                        xqc_test_wlb_evicted_paths_probed_with_ping)
         || !CU_add_test(pSuite, "xqc_test_path_requeue_unacked_on_pto",
                         xqc_test_path_requeue_unacked_on_pto)
         || !CU_add_test(pSuite, "xqc_test_path_requeue_needs_a_working_path",
@@ -1043,6 +1071,10 @@ main(int argc, char *argv[])
                         xqc_test_dead_probe_waits_for_new_data)
         || !CU_add_test(pSuite, "xqc_test_dead_probe_waits_for_moved_packets",
                         xqc_test_dead_probe_waits_for_moved_packets)
+        || !CU_add_test(pSuite, "xqc_test_wlb_probe_moves_data_after_all_paths_silent",
+                        xqc_test_wlb_probe_moves_data_after_all_paths_silent)
+        || !CU_add_test(pSuite, "xqc_test_wlb_probe_waits_for_fired_ptos",
+                        xqc_test_wlb_probe_waits_for_fired_ptos)
         || !CU_add_test(pSuite, "xqc_test_dead_probe_moves_pto_probes",
                         xqc_test_dead_probe_moves_pto_probes)
         || !CU_add_test(pSuite, "xqc_test_backup_skips_dead_primary",
@@ -1083,6 +1115,10 @@ main(int argc, char *argv[])
         || !CU_add_test(pSuite,
                         "xqc_test_send_ctl_indirect_ack_or_drop_keeps",
                         xqc_test_send_ctl_indirect_ack_or_drop_keeps)
+        || !CU_add_test(pSuite, "xqc_test_effective_pto_count_pmtud_probes_idle",
+                        xqc_test_effective_pto_count_pmtud_probes_idle)
+        || !CU_add_test(pSuite, "xqc_test_effective_pto_count_silent_path_after_probes",
+                        xqc_test_effective_pto_count_silent_path_after_probes)
         /* RFC 9000 §6.2 Version Negotiation abort suite */
         || !CU_add_test(pSuite, "xqc_test_vn_abort_on_unsupported_version", xqc_test_vn_abort_on_unsupported_version)
         || !CU_add_test(pSuite, "xqc_test_vn_downgrade_protection_when_version_matches", xqc_test_vn_downgrade_protection_when_version_matches)
@@ -1169,8 +1205,14 @@ main(int argc, char *argv[])
         || !CU_add_test(pSuite, "xqc_test_masque", xqc_test_masque)
         || !CU_add_test(pSuite, "xqc_test_datagram_send_on_path", xqc_test_datagram_send_on_path)
         || !CU_add_test(pSuite, "xqc_test_datagram_frame_path_pinning", xqc_test_datagram_frame_path_pinning)
-        || !CU_add_test(pSuite, "xqc_test_datagram_unsent_cap", xqc_test_datagram_unsent_cap)
         || !CU_add_test(pSuite, "xqc_test_datagram_unsent_delay_cap", xqc_test_datagram_unsent_delay_cap)
+        || !CU_add_test(pSuite, "xqc_test_datagram_backlog_cap", xqc_test_datagram_backlog_cap)
+        || !CU_add_test(pSuite, "xqc_test_datagram_backlog_cap_ignores_stream",
+                        xqc_test_datagram_backlog_cap_ignores_stream)
+        || !CU_add_test(pSuite, "xqc_test_datagram_backlog_cap_skips_0rtt_resend",
+                        xqc_test_datagram_backlog_cap_skips_0rtt_resend)
+        || !CU_add_test(pSuite, "xqc_test_datagram_backlog_cap_renotify_after_send",
+                        xqc_test_datagram_backlog_cap_renotify_after_send)
         || !CU_add_test(pSuite, "xqc_test_mp21_version_enum", xqc_test_mp21_version_enum)
         || !CU_add_test(pSuite, "xqc_test_mp21_frame_type_constants", xqc_test_mp21_frame_type_constants)
         || !CU_add_test(pSuite, "xqc_test_mp21_path_abandon_recv_no_reason", xqc_test_mp21_path_abandon_recv_no_reason)
@@ -1205,11 +1247,13 @@ main(int argc, char *argv[])
         || !CU_add_test(pSuite, "xqc_test_mp21_solo_frame_in_datagram_no_pv", xqc_test_mp21_solo_frame_in_datagram_no_pv)
         || !CU_add_test(pSuite, "xqc_test_mp21_paths_blocked_sent_on_draft21", xqc_test_mp21_paths_blocked_sent_on_draft21)
         || !CU_add_test(pSuite, "xqc_test_mp21_paths_blocked_not_sent_on_draft10", xqc_test_mp21_paths_blocked_not_sent_on_draft10)
+        || !CU_add_test(pSuite, "xqc_test_mp21_paths_blocked_not_sent_below_limit", xqc_test_mp21_paths_blocked_not_sent_below_limit)
+        || !CU_add_test(pSuite, "xqc_test_mp21_paths_blocked_wakes_conn", xqc_test_mp21_paths_blocked_wakes_conn)
         || !CU_add_test(pSuite, "xqc_test_mp21_max_path_id_grant_disabled_by_default", xqc_test_mp21_max_path_id_grant_disabled_by_default)
         || !CU_add_test(pSuite, "xqc_test_mp21_max_path_id_grant_trigger_on_paths_blocked", xqc_test_mp21_max_path_id_grant_trigger_on_paths_blocked)
         || !CU_add_test(pSuite, "xqc_test_mp21_max_path_id_grant_skipped_at_max", xqc_test_mp21_max_path_id_grant_skipped_at_max)
         || !CU_add_test(pSuite, "xqc_test_mp21_max_path_id_grant_rate_limited", xqc_test_mp21_max_path_id_grant_rate_limited)
-        || !CU_add_test(pSuite, "xqc_test_mp21_path_challenge_1200b_validation", xqc_test_mp21_path_challenge_1200b_validation)
+        || !CU_add_test(pSuite, "xqc_test_mp21_path_challenge_small_on_validating_path", xqc_test_mp21_path_challenge_small_on_validating_path)
         || !CU_add_test(pSuite, "xqc_test_mp21_path_challenge_small_on_active_path", xqc_test_mp21_path_challenge_small_on_active_path)
         || !CU_add_test(pSuite, "xqc_test_mp21_loss_replay_should_suppress_stale", xqc_test_mp21_loss_replay_should_suppress_stale)
         || !CU_add_test(pSuite, "xqc_test_mp21_gp10_iteration_visits_all_unused", xqc_test_mp21_gp10_iteration_visits_all_unused)
@@ -1262,8 +1306,7 @@ main(int argc, char *argv[])
         || !CU_add_test(pSuite, "xqc_test_wlb_stream_data_spills_when_primary_is_full", xqc_test_wlb_stream_data_spills_when_primary_is_full)
         || !CU_add_test(pSuite, "xqc_test_wlb_path_replacement_refreshes_cache", xqc_test_wlb_path_replacement_refreshes_cache)
         || !CU_add_test(pSuite, "xqc_test_wlb_control_packets_use_minrtt", xqc_test_wlb_control_packets_use_minrtt)
-        || !CU_add_test(pSuite, "xqc_test_wlb_evicted_path_gets_recovery_probe", xqc_test_wlb_evicted_path_gets_recovery_probe)
-        || !CU_add_test(pSuite, "xqc_test_wlb_evicted_probe_rotates_past_blocked_path", xqc_test_wlb_evicted_probe_rotates_past_blocked_path)
+        || !CU_add_test(pSuite, "xqc_test_wlb_evicted_path_gets_no_payload", xqc_test_wlb_evicted_path_gets_no_payload)
         || !CU_add_test(pSuite, "xqc_test_wlb_stream_data_never_rides_a_blackholed_path", xqc_test_wlb_stream_data_never_rides_a_blackholed_path)
         || !CU_add_test(pSuite, "xqc_test_wlb_blackholed_path_does_not_stall_rounds", xqc_test_wlb_blackholed_path_does_not_stall_rounds)
         || !CU_add_test(pSuite, "xqc_test_wlb_unpinned_blackhole_refreshes_topology", xqc_test_wlb_unpinned_blackhole_refreshes_topology)

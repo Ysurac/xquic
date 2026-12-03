@@ -201,6 +201,37 @@ fi
 grep_err_log
 }
 
+# 1309 abnormal path, draft-21 at the default limits of 8 path IDs: the
+# client opens two paths besides its first as soon as it can, before the ACKs
+# of its connection IDs for path IDs 1 and 2 have all come back, so a path
+# can be refused while path IDs are left. Such a path waits for those ACKs;
+# it is no limit, and draft-ietf-quic-multipath-21 Section 3.2.1 has
+# PATHS_BLOCKED only for an endpoint without unused path IDs: the client
+# sends none, and the transfer completes on three paths.
+case_fork_core_MP_no_paths_blocked_while_path_ids_are_left()
+{
+rm -rf tp_localhost test_session xqc_token
+case_test_start_server ${SERVER_BIN} -l d -e -M -x 1309 > /dev/null
+clear_log
+echo -e "MP sends no PATHS_BLOCKED while path IDs are left ...\c"
+case_test_sudo ${CLIENT_BIN} -s 1024000 -l d -t 1 -E -M -i lo -i lo -i lo -x 1309 > stdlog
+result=`grep ">>>>>>>> pass:1" stdlog`
+sent=`grep "|PATHS_BLOCKED sent|" clog`
+received=`grep "|PATHS_BLOCKED received|" slog`
+cli_res=`grep -E "xqc_conn_destroy\|.*\|err:0x0\|.*\|mp_enable:1\|create:3\|validated:3\|" clog`
+errlog=`grep_err_log`
+if [ -z "$errlog" ] && [ -n "$result" ] && [ -z "$sent" ] && [ -z "$received" ] \
+    && [ -n "$cli_res" ]; then
+    echo ">>>>>>>> pass:1"
+    case_print_result "MP_no_paths_blocked_while_path_ids_are_left" "pass"
+else
+    echo ">>>>>>>> pass:0 (result:${result:+y} sent:${sent:+y} received:${received:+y}" \
+        "cli_res:${cli_res:+y} errlog:${errlog:+y})"
+    case_print_result "MP_no_paths_blocked_while_path_ids_are_left" "fail"
+fi
+grep_err_log
+}
+
 # 727 happy path: default cap, lossy echo transfer completes and the cap
 # machinery stays quiet (no buffered-count rejections logged).
 case_fork_core_stream_reassembly_cap_happy()
@@ -527,6 +558,56 @@ fi
 grep_err_log
 }
 
+case_fork_core_datagram_backlog_cap_not_reached()
+{
+# DATAGRAM backlog cap above the burst (case ID 1200): 1 MB of datagrams
+# with max_dgram_unsent_packets 4096 is never refused, and all of it is
+# sent and echoed back
+case_test_start_server ${SERVER_BIN} -l d -Q 65535 -e -U 1 -x 1200 > svr_stdlog
+rm -rf tp_localhost test_session xqc_token
+clear_log
+echo -e "datagram backlog cap not reached ...\c"
+${CLIENT_BIN} -l d -T 1 -s 1048576 -U 1 -Q 65535 -x 1200 > stdlog
+refused=`grep -c "retry_datagram_send_later" stdlog`
+dgram_res=`grep -o "recv_dgram_bytes:[0-9]*|sent_dgram_bytes:[0-9]*|lost_dgram_bytes:[0-9]*" stdlog`
+errlog=`grep_err_log`
+if [ -z "$errlog" ] && [ "$refused" -eq 0 ] \
+    && [ "$dgram_res" == "recv_dgram_bytes:1048576|sent_dgram_bytes:1048576|lost_dgram_bytes:0" ]; then
+    echo ">>>>>>>> pass:1"
+    case_print_result "datagram_backlog_cap_not_reached" "pass"
+else
+    echo ">>>>>>>> pass:0 (refused:${refused} ${dgram_res} errlog:${errlog:+y})"
+    case_print_result "datagram_backlog_cap_not_reached" "fail"
+fi
+}
+
+case_fork_core_datagram_backlog_cap_refuses_then_recovers()
+{
+# DATAGRAM backlog cap far below the burst (case ID 1203): with
+# max_dgram_unsent_packets 8, writes are refused with -XQC_EAGAIN at the
+# cap, each refusal is followed by dgram_write_notify, and the client still
+# sends all of 1 MB, which is echoed back
+case_test_start_server ${SERVER_BIN} -l d -Q 65535 -e -U 1 -x 1203 > svr_stdlog
+rm -rf tp_localhost test_session xqc_token
+clear_log
+echo -e "datagram backlog cap refuses then recovers ...\c"
+${CLIENT_BIN} -l d -T 1 -s 1048576 -U 1 -Q 65535 -x 1203 > stdlog
+refused=`grep -c "retry_datagram_send_later" stdlog`
+notified=`grep -c "\[dgram\]|dgram_write|" stdlog`
+at_cap=`grep -a -c "|datagram backlog full|dgram_unsent:8|cap:8|" clog`
+dgram_res=`grep -o "recv_dgram_bytes:[0-9]*|sent_dgram_bytes:[0-9]*|lost_dgram_bytes:[0-9]*" stdlog`
+errlog=`grep_err_log`
+if [ -z "$errlog" ] && [ "$refused" -gt 0 ] && [ "$at_cap" -eq "$refused" ] \
+    && [ "$notified" -ge "$refused" ] \
+    && [ "$dgram_res" == "recv_dgram_bytes:1048576|sent_dgram_bytes:1048576|lost_dgram_bytes:0" ]; then
+    echo ">>>>>>>> pass:1"
+    case_print_result "datagram_backlog_cap_refuses_then_recovers" "pass"
+else
+    echo ">>>>>>>> pass:0 (refused:${refused} at_cap:${at_cap} notified:${notified} ${dgram_res} errlog:${errlog:+y})"
+    case_print_result "datagram_backlog_cap_refuses_then_recovers" "fail"
+fi
+}
+
 # 1313: reliable-stream failover, also runnable independently.
 case_fork_core_MP_dead_path_stream_data_resent_on_working_path()
 {
@@ -774,6 +855,88 @@ fi
 grep_err_log
 }
 
+# ── WLB: a path that failed silently gets PING probes, never payload
+# (case IDs 1311/1312). One pinned datagram flow, as a tunnel sends one inner
+# TCP flow. The client counts the datagram-sized packets it sends on the
+# failed path once WLB has evicted it (lost_dgrams); every one is lost. The
+# server, with the same -x, reports the paths the datagrams arrived on, in
+# runs of "path:count" (recv_paths); a PING probe is not counted.
+
+# the server reports when the connection closes, after the client has exited
+wlb_recv_runs() {
+    for i in $(seq 1 50); do
+        runs=`grep -a "\[dgram\]|recv_paths|" svr_stdlog | sed -n 's/.*|recv_paths|\(.*\)|/\1/p'`
+        [ -n "$runs" ] && break
+        sleep 0.1
+    done
+    echo "$runs"
+}
+
+# 1311 happy path: the path comes back after a 4 s outage, and WLB's probe
+# puts it back into use within a second (back_ms). The server must then get
+# the flow's datagrams on it again, after a run on the other path. Without
+# the probe the backed-off PTO takes about 3 s.
+
+case_fork_core_MP_wlb_takes_path_back_after_silent_outage()
+{
+case_test_start_server stdbuf -oL ${SERVER_BIN} -l d -e -M -Q 65535 -U 1 -x 1311 > svr_stdlog
+rm -rf tp_localhost test_session xqc_token
+clear_log
+echo -e "MP WLB takes a path back after a silent outage ...\c"
+case_test_sudo ${CLIENT_BIN} -l d -t 3 -M -i lo -i lo -x 1311 -Q 65535 -U 1 -T 1 -e 1000 --epoch_timeout 20000 > stdlog
+result=`grep "\[dgram\]|wlb_outage|" stdlog`
+lost=`echo "$result" | sed -n 's/.*|lost_dgrams:\([0-9]*\)|.*/\1/p'`
+back=`echo "$result" | sed -n 's/.*|back_ms:\([0-9]*\)|.*/\1/p'`
+dead=`grep "\[dgram\]|silent_path|start|path:" stdlog | sed -n 's/.*|path:\([0-9]*\)|.*/\1/p'`
+runs=`wlb_recv_runs`
+last=${runs##*,}
+prev=${runs%,*}; prev=${prev##*,}
+probe=`grep "|wlb|evicted_probe|" clog`
+cli_res=`grep -E "xqc_conn_destroy.*mp_enable:1" clog`
+errlog=`grep_err_log`
+if [ -z "$errlog" ] && [ "$lost" = "0" ] && [ -n "$back" ] && [ "$back" -lt 1500 ] \
+    && [ -n "$dead" ] && [ "$prev" != "$runs" ] && [ "${last%%:*}" = "$dead" ] \
+    && [ "${last#*:}" -ge 50 ] && [ "${prev%%:*}" != "$dead" ] \
+    && [ -n "$probe" ] && [ -n "$cli_res" ]; then
+    echo ">>>>>>>> pass:1"
+    case_print_result "MP_wlb_takes_path_back_after_silent_outage" "pass"
+else
+    echo ">>>>>>>> pass:0 (lost:$lost back:$back dead:$dead runs:$runs)"
+    case_print_result "MP_wlb_takes_path_back_after_silent_outage" "fail"
+fi
+grep_err_log
+}
+
+case_fork_core_MP_wlb_sends_no_datagram_on_dead_path()
+{
+case_test_start_server stdbuf -oL ${SERVER_BIN} -l d -e -M -Q 65535 -U 1 -x 1312 > svr_stdlog
+rm -rf tp_localhost test_session xqc_token
+clear_log
+echo -e "MP WLB sends no datagram on a dead path ...\c"
+case_test_sudo ${CLIENT_BIN} -l d -t 3 -M -i lo -i lo -x 1312 -Q 65535 -U 1 -T 1 -e 1000 --epoch_timeout 20000 > stdlog
+result=`grep "\[dgram\]|wlb_outage|" stdlog`
+lost=`echo "$result" | sed -n 's/.*|lost_dgrams:\([0-9]*\)|.*/\1/p'`
+max_gap=`grep "\[dgram\]|silent_path|sent:" stdlog | sed -n 's/.*|max_gap_ms:\([0-9]*\)|.*/\1/p'`
+dead=`grep "\[dgram\]|silent_path|start|path:" stdlog | sed -n 's/.*|path:\([0-9]*\)|.*/\1/p'`
+runs=`wlb_recv_runs`
+last=${runs##*,}
+prev=${runs%,*}; prev=${prev##*,}
+probe=`grep "|wlb|evicted_probe|" clog`
+cli_res=`grep -E "xqc_conn_destroy.*mp_enable:1" clog`
+errlog=`grep_err_log`
+if [ -z "$errlog" ] && [ "$lost" = "0" ] && [ -n "$max_gap" ] && [ "$max_gap" -lt 1000 ] \
+    && [ -n "$dead" ] && [ "$prev" != "$runs" ] && [ "${prev%%:*}" = "$dead" ] \
+    && [ "${last%%:*}" != "$dead" ] && [ "${last#*:}" -ge 50 ] \
+    && [ -n "$probe" ] && [ -n "$cli_res" ]; then
+    echo ">>>>>>>> pass:1"
+    case_print_result "MP_wlb_sends_no_datagram_on_dead_path" "pass"
+else
+    echo ">>>>>>>> pass:0 (lost:$lost max_gap:$max_gap dead:$dead runs:$runs)"
+    case_print_result "MP_wlb_sends_no_datagram_on_dead_path" "fail"
+fi
+grep_err_log
+}
+
 # 811: size-specific black-hole recovery with bidirectional datagrams.
 case_fork_core_pmtud_path_shrinks_by_8_bytes()
 {
@@ -803,6 +966,7 @@ case_test_case "MP_datagrams_leave_silently_failed_path" --id 1300 --mode self-r
 case_test_case "MP_datagrams_resume_after_all_paths_failed_silently" --id 1301 --mode self-reporting --run case_fork_core_MP_datagrams_resume_after_all_paths_failed_silently
 case_test_case "MP_draft21_reports_path_blocked" --id 1307 --mode self-reporting --run case_fork_core_MP_draft21_reports_path_blocked
 case_test_case "MP_draft10_refuses_path_without_paths_blocked" --id 1308 --mode self-reporting --run case_fork_core_MP_draft10_refuses_path_without_paths_blocked
+case_test_case "MP_no_paths_blocked_while_path_ids_are_left" --id 1309 --mode self-reporting --run case_fork_core_MP_no_paths_blocked_while_path_ids_are_left
 case_test_case "stream_reassembly_cap_happy" --id 727 --mode self-reporting --run case_fork_core_stream_reassembly_cap_happy
 case_test_case "stream_reassembly_cap_pressure_recovery" --id 728 --mode self-reporting --run case_fork_core_stream_reassembly_cap_pressure_recovery
 case_test_case "max_pkt_out_size_at_cap" --id 735 --mode self-reporting --run case_fork_core_max_pkt_out_size_at_cap
@@ -816,6 +980,8 @@ case_test_case "pmtud_path_below_base" --id 807 --mode self-reporting --run case
 case_test_case "pmtud_outage_stays_at_base" --id 808 --mode self-reporting --run case_fork_core_pmtud_outage_stays_at_base
 case_test_case "pmtud_smaller_second_path_validates" --id 809 --mode self-reporting --run case_fork_core_pmtud_smaller_second_path_validates
 case_test_case "pmtud_new_path_starts_at_base" --id 810 --mode self-reporting --run case_fork_core_pmtud_new_path_starts_at_base
+case_test_case "datagram_backlog_cap_not_reached" --id 1200 --mode self-reporting --run case_fork_core_datagram_backlog_cap_not_reached
+case_test_case "datagram_backlog_cap_refuses_then_recovers" --id 1203 --mode self-reporting --run case_fork_core_datagram_backlog_cap_refuses_then_recovers
 case_test_case "MP_minrtt_skips_dead_path" --id 1315 --mode self-reporting --run case_fork_core_MP_minrtt_skips_dead_path
 case_test_case "MP_minrtt_keeps_only_path_through_outage" --id 1316 --mode self-reporting --run case_fork_core_MP_minrtt_keeps_only_path_through_outage
 case_test_case "MP_backup_skips_dead_primary" --id 1317 --mode self-reporting --run case_fork_core_MP_backup_skips_dead_primary
@@ -825,6 +991,8 @@ case_test_case "MP_backup_probes_standby_path_when_probing_on" --id 1320 --mode 
 
 case_test_case "MP_dead_path_stream_data_resent_on_working_path" --id 1313 --mode self-reporting --run case_fork_core_MP_dead_path_stream_data_resent_on_working_path
 case_test_case "MP_only_path_stream_data_kept_through_outage" --id 1314 --mode self-reporting --run case_fork_core_MP_only_path_stream_data_kept_through_outage
+case_test_case "MP_wlb_takes_path_back_after_silent_outage" --id 1311 --mode self-reporting --run case_fork_core_MP_wlb_takes_path_back_after_silent_outage
+case_test_case "MP_wlb_sends_no_datagram_on_dead_path" --id 1312 --mode self-reporting --run case_fork_core_MP_wlb_sends_no_datagram_on_dead_path
 case_test_case "pmtud_path_shrinks_by_8_bytes" --id 811 --mode self-reporting --run case_fork_core_pmtud_path_shrinks_by_8_bytes
 
 if case_test_is_discovery; then

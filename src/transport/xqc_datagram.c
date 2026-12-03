@@ -14,6 +14,75 @@
 #include "src/transport/xqc_packet_out.h"
 
 
+/* floor of the delay-based cap: room for a burst on a slow path */
+#define XQC_DGRAM_UNSENT_MIN_PACKETS 64
+
+/*
+ * The unsent-datagram cap now: max_dgram_unsent_packets, lowered by
+ * max_dgram_unsent_delay_ms to what the active paths drain in that time.
+ * 0 = no cap.
+ */
+static uint64_t
+xqc_datagram_unsent_cap(xqc_connection_t *conn)
+{
+    uint64_t cap = conn->conn_settings.max_dgram_unsent_packets;
+    uint64_t delay_ms = conn->conn_settings.max_dgram_unsent_delay_ms;
+    uint64_t bw = 0, pkts, pkt_size;
+    xqc_list_head_t *pos, *next;
+    xqc_path_ctx_t *path;
+
+    if (cap == 0 || delay_ms == 0) {
+        return cap;
+    }
+
+    xqc_list_for_each_safe(pos, next, &conn->conn_paths_list) {
+        path = xqc_list_entry(pos, xqc_path_ctx_t, path_list);
+        if (path->path_state == XQC_PATH_STATE_ACTIVE && path->path_send_ctl) {
+            bw += xqc_send_ctl_get_est_bw(path->path_send_ctl);
+        }
+    }
+
+    pkt_size = conn->pkt_out_size ? conn->pkt_out_size : XQC_PACKET_OUT_SIZE;
+    pkts = bw * delay_ms / 1000 / pkt_size;
+    pkts = xqc_max(pkts, XQC_DGRAM_UNSENT_MIN_PACKETS);
+    return xqc_min(pkts, cap);
+}
+
+/* The DATAGRAM backlog cap (max_dgram_unsent_packets) is reached. */
+static xqc_bool_t
+xqc_datagram_backlog_full(xqc_connection_t *conn)
+{
+    uint64_t cap = xqc_datagram_unsent_cap(conn);
+
+    if (cap && xqc_send_queue_get_dgram_unsent_num(conn->conn_send_queue) >= cap) {
+        xqc_log(conn->log, XQC_LOG_DEBUG, "|datagram backlog full|dgram_unsent:%ui|cap:%ui|",
+                xqc_send_queue_get_dgram_unsent_num(conn->conn_send_queue), cap);
+        conn->conn_send_queue->sndq_dgram_backlog_full = XQC_TRUE;
+        return XQC_TRUE;
+    }
+    return XQC_FALSE;
+}
+
+/* Notify once the backlog is down to half the cap, so the application
+ * does not wake up for every packet sent at the cap. */
+xqc_bool_t
+xqc_datagram_notify_backlog_drained(xqc_connection_t *conn)
+{
+    xqc_send_queue_t *sq = conn->conn_send_queue;
+    uint64_t cap;
+
+    if (!sq->sndq_dgram_backlog_full) {
+        return XQC_FALSE;
+    }
+    cap = xqc_datagram_unsent_cap(conn);
+    if (cap && xqc_send_queue_get_dgram_unsent_num(sq) > cap / 2) {
+        return XQC_FALSE;
+    }
+    sq->sndq_dgram_backlog_full = XQC_FALSE;
+    xqc_datagram_notify_write(conn);
+    return XQC_TRUE;
+}
+
 xqc_datagram_0rtt_buffer_t* 
 xqc_datagram_create_0rtt_buffer(void *data, size_t data_len, 
     uint64_t dgram_id, xqc_data_qos_level_t qos_level)
@@ -183,87 +252,6 @@ xqc_datagram_get_mss_on_path(xqc_connection_t *conn, uint64_t path_id)
     return mss;
 }
 
-/* floor of the delay-based cap: room for a burst on a slow path */
-#define XQC_DGRAM_UNSENT_MIN_PACKETS 64
-
-/*
- * The unsent-datagram cap now: max_dgram_unsent_packets, lowered by
- * max_dgram_unsent_delay_ms to what the active paths drain in that time.
- * 0 = no cap.
- */
-static uint64_t
-xqc_datagram_unsent_cap(xqc_connection_t *conn)
-{
-    uint64_t cap = conn->conn_settings.max_dgram_unsent_packets;
-    uint64_t delay_ms = conn->conn_settings.max_dgram_unsent_delay_ms;
-    uint64_t bw = 0, pkts, pkt_size;
-    xqc_list_head_t *pos, *next;
-    xqc_path_ctx_t *path;
-
-    if (cap == 0 || delay_ms == 0) {
-        return cap;
-    }
-
-    xqc_list_for_each_safe(pos, next, &conn->conn_paths_list) {
-        path = xqc_list_entry(pos, xqc_path_ctx_t, path_list);
-        if (path->path_state == XQC_PATH_STATE_ACTIVE && path->path_send_ctl) {
-            bw += xqc_send_ctl_get_est_bw(path->path_send_ctl);
-        }
-    }
-
-    pkt_size = conn->pkt_out_size ? conn->pkt_out_size : XQC_PACKET_OUT_SIZE;
-    pkts = bw * delay_ms / 1000 / pkt_size;
-    pkts = xqc_max(pkts, XQC_DGRAM_UNSENT_MIN_PACKETS);
-    return xqc_min(pkts, cap);
-}
-
-/*
- * True when the unsent-datagram cap is reached. The flag makes
- * xqc_datagram_notify_unsent_room() wake the sender once the backlog has
- * drained.
- */
-static xqc_bool_t
-xqc_datagram_unsent_full(xqc_connection_t *conn)
-{
-    uint64_t cap = xqc_datagram_unsent_cap(conn);
-    uint64_t unsent;
-
-    if (cap == 0) {
-        return XQC_FALSE;
-    }
-
-    unsent = xqc_send_queue_get_unsent_packets_num(conn->conn_send_queue);
-    if (unsent < cap) {
-        return XQC_FALSE;
-    }
-
-    conn->conn_flag |= XQC_CONN_FLAG_DGRAM_WAIT_FOR_UNSENT;
-    xqc_log(conn->log, XQC_LOG_DEBUG, "|too many unsent packets|unsent:%ui|cap:%ui|",
-            unsent, cap);
-    return XQC_TRUE;
-}
-
-/*
- * Wake a sender stopped by the unsent-datagram cap once half of it has
- * drained, so it does not get one -XQC_EAGAIN per packet sent.
- */
-void
-xqc_datagram_notify_unsent_room(xqc_connection_t *conn)
-{
-    if (!(conn->conn_flag & XQC_CONN_FLAG_DGRAM_WAIT_FOR_UNSENT)) {
-        return;
-    }
-
-    if (xqc_send_queue_get_unsent_packets_num(conn->conn_send_queue) * 2
-        > xqc_datagram_unsent_cap(conn))
-    {
-        return;
-    }
-
-    conn->conn_flag &= ~XQC_CONN_FLAG_DGRAM_WAIT_FOR_UNSENT;
-    xqc_datagram_notify_write(conn);
-}
-
 /*
  * @brief the API to send a datagram over the QUIC connection
  *
@@ -330,13 +318,13 @@ xqc_int_t xqc_datagram_send(xqc_connection_t *conn, void *data,
         }
     }
 
-    if (!xqc_send_queue_can_write(conn->conn_send_queue)) {
-        conn->conn_send_queue->sndq_full = XQC_TRUE;
-        xqc_log(conn->log, XQC_LOG_DEBUG, "|too many packets used|ctl_packets_used:%ud|", conn->conn_send_queue->sndq_packets_used);
+    if (xqc_datagram_backlog_full(conn)) {
         return -XQC_EAGAIN;
     }
 
-    if (xqc_datagram_unsent_full(conn)) {
+    if (!xqc_send_queue_can_write(conn->conn_send_queue)) {
+        conn->conn_send_queue->sndq_full = XQC_TRUE;
+        xqc_log(conn->log, XQC_LOG_DEBUG, "|too many packets used|ctl_packets_used:%ud|", conn->conn_send_queue->sndq_packets_used);
         return -XQC_EAGAIN;
     }
 
@@ -460,15 +448,15 @@ xqc_datagram_send_on_path(xqc_connection_t *conn, void *data,
         return -XQC_EAGAIN;
     }
 
+    if (xqc_datagram_backlog_full(conn)) {
+        return -XQC_EAGAIN;
+    }
+
     if (!xqc_send_queue_can_write(conn->conn_send_queue)) {
         conn->conn_send_queue->sndq_full = XQC_TRUE;
         xqc_log(conn->log, XQC_LOG_DEBUG,
                 "|too many packets used|ctl_packets_used:%ud|",
                 conn->conn_send_queue->sndq_packets_used);
-        return -XQC_EAGAIN;
-    }
-
-    if (xqc_datagram_unsent_full(conn)) {
         return -XQC_EAGAIN;
     }
 
@@ -616,15 +604,18 @@ xqc_datagram_send_multiple_internal(xqc_connection_t *conn,
             return -XQC_EDGRAM_TOO_LARGE;
         }
 
+        /* Not on the internal 0-RTT resend (use_supplied_dgram_id): those
+         * datagrams were already accepted, and xqc_conn_resend_0rtt_datagram()
+         * treats -XQC_EAGAIN as an internal error. */
+        if (!use_supplied_dgram_id && xqc_datagram_backlog_full(conn)) {
+            ret = -XQC_EAGAIN;
+            break;
+        }
+
         if (!xqc_send_queue_can_write(conn->conn_send_queue)) {
             conn->conn_send_queue->sndq_full = XQC_TRUE;
             xqc_log(conn->log, XQC_LOG_DEBUG, "|too many packets used|ctl_packets_used:%ud|", conn->conn_send_queue->sndq_packets_used);
             ret =  -XQC_EAGAIN;
-            break;
-        }
-
-        if (xqc_datagram_unsent_full(conn)) {
-            ret = -XQC_EAGAIN;
             break;
         }
 

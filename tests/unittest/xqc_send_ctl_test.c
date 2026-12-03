@@ -16,6 +16,7 @@
 #include "src/transport/xqc_transport_params.h"
 #include "src/transport/xqc_packet_out.h"
 #include "src/transport/xqc_frame.h"
+#include "src/transport/xqc_frame_parser.h"
 
 
 /*
@@ -133,6 +134,244 @@ xqc_test_path_validation_destroy_path(xqc_path_ctx_t *path)
 {
     xqc_send_ctl_destroy(path->path_send_ctl);
     xqc_free(path);
+}
+
+
+/*
+ * a packet of len bytes with frames on path, before the AEAD tag; what
+ * xqc_send_ctl_amplification_allows() decides for it after pending bytes
+ */
+static xqc_bool_t
+xqc_test_new_path_allows(xqc_path_ctx_t *path, xqc_packet_out_t *po,
+    uint64_t frames, size_t len, size_t pending)
+{
+    xqc_memzero(po, sizeof(*po));
+    po->po_frame_types = frames;
+    po->po_used_size = len;
+    return xqc_send_ctl_amplification_allows(path->path_send_ctl, po,
+                                             pending);
+}
+
+
+/*
+ * RFC 9000 Sections 8.1, 8.2.1 and 8.2.2: a server sends to the peer address
+ * of a new path, before validating it, at most three times the bytes it
+ * received from it, the datagram being sent included, and expands a
+ * PATH_CHALLENGE or PATH_RESPONSE datagram to 1200 bytes only within that.
+ */
+void
+xqc_test_new_path_anti_amplification(void)
+{
+    xqc_connection_t *conn = test_engine_connect();
+    xqc_path_ctx_t *path;
+    xqc_send_ctl_t *send_ctl;
+    xqc_packet_out_t po;
+    size_t dgram = 30 + XQC_TLS_AEAD_OVERHEAD_MAX_LEN;
+
+    CU_ASSERT_FATAL(conn != NULL);
+    conn->conn_type = XQC_CONN_TYPE_SERVER;
+    conn->enable_multipath = XQC_TRUE;
+    path = xqc_test_path_validation_create_path(conn);
+    CU_ASSERT_FATAL(path != NULL);
+    path->path_state = XQC_PATH_STATE_VALIDATING;
+    send_ctl = path->path_send_ctl;
+
+    /* no byte received: not even the first datagram */
+    CU_ASSERT_TRUE(xqc_send_ctl_check_anti_amplification(send_ctl, 0));
+    CU_ASSERT_FALSE(xqc_test_new_path_allows(path, &po,
+                        XQC_FRAME_BIT_PATH_RESPONSE, 30, 0));
+
+    /* 38 bytes received: two small datagrams, unexpanded */
+    send_ctl->ctl_bytes_recv = 38;
+    CU_ASSERT_TRUE(xqc_test_new_path_allows(path, &po,
+                       XQC_FRAME_BIT_PATH_RESPONSE, 30, 0));
+    CU_ASSERT(po.po_flag & XQC_POF_NO_PATH_PADDING);
+    CU_ASSERT_FALSE(path->path_challenge_unpadded);
+    CU_ASSERT_TRUE(xqc_test_new_path_allows(path, &po,
+                       XQC_FRAME_BIT_PATH_CHALLENGE, 30, dgram));
+    CU_ASSERT(po.po_flag & XQC_POF_NO_PATH_PADDING);
+    CU_ASSERT_TRUE(path->path_challenge_unpadded);
+    CU_ASSERT_FALSE(xqc_test_new_path_allows(path, &po,
+                        XQC_FRAME_BIT_PATH_CHALLENGE, 30, 2 * dgram));
+
+    /* room for 1200 bytes: expanded to 1200 bytes, not more */
+    send_ctl->ctl_bytes_recv = 400;
+    CU_ASSERT_TRUE(xqc_test_new_path_allows(path, &po,
+                       XQC_FRAME_BIT_PATH_RESPONSE, 30, 0));
+    CU_ASSERT(po.po_flag & XQC_POF_PATH_MIN_PADDING);
+    CU_ASSERT_FALSE(po.po_flag & XQC_POF_NO_PATH_PADDING);
+    CU_ASSERT_TRUE(xqc_test_new_path_allows(path, &po,
+                       XQC_FRAME_BIT_PATH_RESPONSE, 30, 1));
+    CU_ASSERT(po.po_flag & XQC_POF_NO_PATH_PADDING);
+
+    /* the bytes sent on the path count */
+    send_ctl->ctl_bytes_send = 1200;
+    CU_ASSERT_FALSE(xqc_test_new_path_allows(path, &po,
+                        XQC_FRAME_BIT_STREAM, 30, 0));
+
+    /* a validated path, and a client, are not limited */
+    path->path_state = XQC_PATH_STATE_ACTIVE;
+    CU_ASSERT_TRUE(xqc_test_new_path_allows(path, &po,
+                       XQC_FRAME_BIT_PATH_CHALLENGE, 1300, 0));
+    CU_ASSERT_FALSE(po.po_flag
+                    & (XQC_POF_NO_PATH_PADDING | XQC_POF_PATH_MIN_PADDING));
+    path->path_state = XQC_PATH_STATE_VALIDATING;
+    conn->conn_type = XQC_CONN_TYPE_CLIENT;
+    CU_ASSERT_TRUE(xqc_test_new_path_allows(path, &po,
+                       XQC_FRAME_BIT_PATH_CHALLENGE, 1300, 0));
+
+    xqc_test_path_validation_destroy_path(path);
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/*
+ * a packet of len bytes with frames, expanded to 1200 bytes as when it first
+ * went out: what a PTO probe or a retransmission copies
+ */
+static void
+xqc_test_new_path_expanded(xqc_connection_t *conn, xqc_packet_out_t *po,
+    unsigned char *buf, uint64_t frames, size_t len)
+{
+    xqc_memzero(po, sizeof(*po));
+    po->po_buf = buf;
+    po->po_buf_size = XQC_PACKET_OUT_BUF_CAP;
+    po->po_frame_types = frames;
+    po->po_used_size = len;
+    xqc_gen_padding_frame(conn, po);
+}
+
+
+/*
+ * RFC 9000 Sections 8.2.1 and 8.2.2: a PATH_CHALLENGE or PATH_RESPONSE sent
+ * again on a new path that the server has not validated goes out without the
+ * padding of its first transmission when less than 1200 bytes are left
+ * under the anti-amplification limit, and keeps it when 1200 bytes are.
+ */
+void
+xqc_test_new_path_anti_amplification_resend(void)
+{
+    static const uint64_t frames[] = {
+        XQC_FRAME_BIT_PATH_CHALLENGE,
+        XQC_FRAME_BIT_PATH_RESPONSE,
+    };
+    xqc_connection_t *conn = test_engine_connect();
+    unsigned char buf[XQC_PACKET_OUT_BUF_CAP];
+    xqc_path_ctx_t *path;
+    xqc_send_ctl_t *send_ctl;
+    xqc_packet_out_t po;
+    size_t len = 30, dgram = 30 + XQC_TLS_AEAD_OVERHEAD_MAX_LEN;
+
+    CU_ASSERT_FATAL(conn != NULL);
+    conn->conn_type = XQC_CONN_TYPE_SERVER;
+    conn->enable_multipath = XQC_TRUE;
+    path = xqc_test_path_validation_create_path(conn);
+    CU_ASSERT_FATAL(path != NULL);
+    path->path_state = XQC_PATH_STATE_VALIDATING;
+    send_ctl = path->path_send_ctl;
+
+    /* one expanded datagram received */
+    send_ctl->ctl_bytes_recv = XQC_QUIC_MIN_MSS;
+
+    for (size_t i = 0; i < sizeof(frames) / sizeof(frames[0]); i++) {
+        /* two expanded datagrams and an ACK sent: 1164 bytes left */
+        send_ctl->ctl_bytes_send = 2 * XQC_QUIC_MIN_MSS + 36;
+        path->path_challenge_unpadded = XQC_FALSE;
+        xqc_test_new_path_expanded(conn, &po, buf, frames[i], len);
+        CU_ASSERT_EQUAL(po.po_used_size + XQC_TLS_AEAD_OVERHEAD_MAX_LEN,
+                        XQC_QUIC_MIN_MSS);
+        CU_ASSERT_TRUE(xqc_send_ctl_amplification_allows(send_ctl, &po, 0));
+        CU_ASSERT_EQUAL(po.po_used_size, len);
+        CU_ASSERT_PTR_NULL(po.po_padding);
+        CU_ASSERT_FALSE(po.po_frame_types & XQC_FRAME_BIT_PADDING);
+        CU_ASSERT(po.po_flag & XQC_POF_NO_PATH_PADDING);
+        CU_ASSERT_EQUAL(path->path_challenge_unpadded,
+                        frames[i] == XQC_FRAME_BIT_PATH_CHALLENGE);
+
+        /* 1200 bytes left: it goes out expanded again */
+        send_ctl->ctl_bytes_send = 2 * XQC_QUIC_MIN_MSS;
+        xqc_test_new_path_expanded(conn, &po, buf, frames[i], len);
+        CU_ASSERT_TRUE(xqc_send_ctl_amplification_allows(send_ctl, &po, 0));
+        CU_ASSERT_EQUAL(po.po_used_size + XQC_TLS_AEAD_OVERHEAD_MAX_LEN,
+                        XQC_QUIC_MIN_MSS);
+        CU_ASSERT(po.po_flag & XQC_POF_PATH_MIN_PADDING);
+
+        /*
+         * room for less than the unexpanded datagram: it waits, and is
+         * expanded once 1200 bytes are left
+         */
+        send_ctl->ctl_bytes_send = 3 * XQC_QUIC_MIN_MSS - dgram + 1;
+        xqc_test_new_path_expanded(conn, &po, buf, frames[i], len);
+        CU_ASSERT_FALSE(xqc_send_ctl_amplification_allows(send_ctl, &po, 0));
+        send_ctl->ctl_bytes_recv = 2 * XQC_QUIC_MIN_MSS;
+        CU_ASSERT_TRUE(xqc_send_ctl_amplification_allows(send_ctl, &po, 0));
+        CU_ASSERT(po.po_flag & XQC_POF_PATH_MIN_PADDING);
+        send_ctl->ctl_bytes_recv = XQC_QUIC_MIN_MSS;
+    }
+
+    xqc_test_path_validation_destroy_path(path);
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/* the number of queued packets that carry a PATH_CHALLENGE */
+static int
+xqc_test_queued_path_challenges(xqc_connection_t *conn)
+{
+    xqc_list_head_t *pos;
+    xqc_packet_out_t *po;
+    int n = 0;
+
+    xqc_list_for_each(pos, &conn->conn_send_queue->sndq_send_packets_high_pri)
+    {
+        po = xqc_list_entry(pos, xqc_packet_out_t, po_list);
+        if (po->po_frame_types & XQC_FRAME_BIT_PATH_CHALLENGE) {
+            n++;
+        }
+    }
+
+    return n;
+}
+
+
+/*
+ * RFC 9000 Sections 8.2.1 and 8.2.3: a path validated by an unexpanded
+ * PATH_CHALLENGE is challenged again with a new payload, now expanded.
+ */
+void
+xqc_test_new_path_mtu_validation(void)
+{
+    xqc_connection_t *conn = test_engine_connect();
+    unsigned char first[XQC_PATH_CHALLENGE_DATA_LEN];
+    xqc_path_ctx_t *path;
+    int queued;
+
+    CU_ASSERT_FATAL(conn != NULL);
+    conn->conn_type = XQC_CONN_TYPE_SERVER;
+    conn->enable_multipath = XQC_TRUE;
+
+    for (int unpadded = 0; unpadded <= 1; unpadded++) {
+        path = xqc_test_path_validation_create_path(conn);
+        CU_ASSERT_FATAL(path != NULL);
+        CU_ASSERT_EQUAL(xqc_path_init(path, conn), XQC_OK);
+        CU_ASSERT_EQUAL(path->path_state, XQC_PATH_STATE_VALIDATING);
+
+        path->path_challenge_unpadded = unpadded;
+        xqc_memcpy(first, path->path_challenge_data, sizeof(first));
+        queued = xqc_test_queued_path_challenges(conn);
+
+        xqc_path_validate(path);
+        CU_ASSERT_EQUAL(path->path_state, XQC_PATH_STATE_ACTIVE);
+        CU_ASSERT_FALSE(path->path_challenge_unpadded);
+        CU_ASSERT_EQUAL(xqc_test_queued_path_challenges(conn),
+                        queued + unpadded);
+        CU_ASSERT_EQUAL(memcmp(first, path->path_challenge_data,
+                               sizeof(first)) != 0, unpadded);
+
+        xqc_test_path_validation_destroy_path(path);
+    }
+
+    xqc_engine_destroy(conn->engine);
 }
 
 
@@ -656,6 +895,70 @@ xqc_test_path_challenge_write_error_keeps_payload(void)
     CU_ASSERT_EQUAL(path->path_state, XQC_PATH_STATE_ACTIVE);
 
     xqc_test_path_challenge_destroy(conn, path);
+}
+
+
+/*
+ * RFC 9000 Sections 8.2.1 and 8.2.3: a PATH_RESPONSE to one of the two copies
+ * of an unexpanded PATH_CHALLENGE that a PTO sends validates the path, which
+ * is challenged again for its MTU with a new payload, and the PATH_RESPONSE to
+ * the other copy still matches. When that PATH_CHALLENGE cannot be written,
+ * the payload already sent stays.
+ */
+void
+xqc_test_new_path_mtu_challenge_keeps_payload(void)
+{
+    unsigned char sent[XQC_PATH_CHALLENGE_DATA_LEN];
+    unsigned char other[XQC_PATH_CHALLENGE_DATA_LEN];
+    xqc_connection_t *conn;
+    xqc_path_ctx_t *path;
+    size_t pkt_out_size;
+    int queued;
+
+    for (int write_fails = 0; write_fails <= 1; write_fails++) {
+        conn = test_engine_connect();
+        CU_ASSERT_FATAL(conn != NULL);
+        conn->conn_type = XQC_CONN_TYPE_SERVER;
+        path = xqc_test_path_challenge_validating_path(conn);
+        CU_ASSERT_FATAL(path != NULL);
+
+        /* its PATH_CHALLENGE went out unexpanded */
+        path->path_challenge_unpadded = XQC_TRUE;
+        memcpy(sent, path->path_challenge_data, sizeof(sent));
+        queued = xqc_test_queued_path_challenges(conn);
+
+        /* packet header construction fails for the next PATH_CHALLENGE */
+        pkt_out_size = conn->pkt_out_size;
+        if (write_fails) {
+            conn->pkt_out_size = 0;
+        }
+
+        CU_ASSERT_EQUAL(xqc_test_path_response_recv(conn, sent), XQC_OK);
+        conn->pkt_out_size = pkt_out_size;
+        CU_ASSERT_EQUAL(path->path_state, XQC_PATH_STATE_ACTIVE);
+
+        if (write_fails) {
+            CU_ASSERT_EQUAL(xqc_test_queued_path_challenges(conn), queued);
+            CU_ASSERT_EQUAL(path->path_challenge_resends, 0);
+            CU_ASSERT(memcmp(path->path_challenge_data, sent,
+                             sizeof(sent)) == 0);
+
+        } else {
+            CU_ASSERT_EQUAL(xqc_test_queued_path_challenges(conn),
+                            queued + 1);
+            CU_ASSERT(memcmp(path->path_challenge_data, sent,
+                             sizeof(sent)) != 0);
+        }
+
+        CU_ASSERT_TRUE(xqc_path_challenge_data_match(path, sent));
+
+        /* no PATH_CHALLENGE carried this payload */
+        memcpy(other, sent, sizeof(other));
+        other[0] ^= 0xff;
+        CU_ASSERT_FALSE(xqc_path_challenge_data_match(path, other));
+
+        xqc_test_path_challenge_destroy(conn, path);
+    }
 }
 
 
@@ -1435,6 +1738,89 @@ xqc_test_pc_example(xqc_path_ctx_t *path, xqc_usec_t ack_ms,
 
 
 /*
+ * Packets 2 and 3, sent 990 ms apart, are lost by the time threshold when
+ * packet 4, sent at 1100 ms, is acknowledged at 1110 ms: persistent
+ * congestion. same_path decides whether the ACK gives an RTT sample.
+ */
+static void
+xqc_test_pc_lost_then_ack_4(xqc_path_ctx_t *path, xqc_bool_t same_path)
+{
+    xqc_connection_t *conn = path->parent_conn;
+    xqc_pktno_range_t ack_1[] = {{.low = 1, .high = 1}};
+    xqc_pktno_range_t ack_4[] = {{.low = 4, .high = 4}};
+    xqc_ack_info_t ack_info;
+
+    xqc_test_pc_setup(path);
+    CU_ASSERT_FATAL(conn->conn_settings.initial_rtt != 10000);
+
+    xqc_test_pc_send(path, 1, 0);
+    xqc_test_pc_ack(path, 12, ack_1, 1);
+    xqc_test_pc_send(path, 2, 10);
+    xqc_test_pc_send(path, 3, 1000);
+    xqc_test_pc_send(path, 4, 1100);
+
+    memset(&ack_info, 0, sizeof(ack_info));
+    ack_info.pns = XQC_PNS_APP_DATA;
+    ack_info.path_id = path->path_id;
+    ack_info.n_ranges = 1;
+    memcpy(ack_info.ranges, ack_4, sizeof(ack_4));
+    ack_info.largest_acked = 4;
+    CU_ASSERT_EQUAL(xqc_send_ctl_on_ack_received(path->path_send_ctl,
+                        path->path_pn_ctl, conn->conn_send_queue, &ack_info,
+                        xqc_test_pc_ms(1110), same_path),
+                    XQC_OK);
+
+    /* persistent congestion collapsed the window */
+    CU_ASSERT_EQUAL(path->path_send_ctl->ctl_max_bytes_in_flight, 0);
+}
+
+
+/*
+ * RFC 9002 5.2: the ACK that establishes persistent congestion also gives
+ * an RTT sample on the path; the estimator starts again from that sample,
+ * not from the initial RTT.
+ */
+void
+xqc_test_send_ctl_pc_keeps_rtt_sample_of_the_ack(void)
+{
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_FATAL(conn != NULL);
+    xqc_send_ctl_t *send_ctl = conn->conn_initial_path->path_send_ctl;
+
+    xqc_test_pc_lost_then_ack_4(conn->conn_initial_path, XQC_TRUE);
+
+    /* the 10 ms sample of this ACK */
+    CU_ASSERT(send_ctl->ctl_first_rtt_sample_time != 0);
+    CU_ASSERT_EQUAL(send_ctl->ctl_srtt, 10000);
+    CU_ASSERT_EQUAL(send_ctl->ctl_minrtt, 10000);
+    CU_ASSERT_EQUAL(send_ctl->ctl_rttvar, 5000);
+
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/*
+ * The same ACK on another path gives no RTT sample: nothing is seeded, and
+ * the path keeps the initial RTT until one of its packets is acknowledged.
+ */
+void
+xqc_test_send_ctl_pc_without_rtt_sample_keeps_initial_rtt(void)
+{
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_FATAL(conn != NULL);
+    xqc_send_ctl_t *send_ctl = conn->conn_initial_path->path_send_ctl;
+
+    xqc_test_pc_lost_then_ack_4(conn->conn_initial_path, XQC_FALSE);
+
+    CU_ASSERT_EQUAL(send_ctl->ctl_first_rtt_sample_time, 0);
+    CU_ASSERT_EQUAL(send_ctl->ctl_srtt, conn->conn_settings.initial_rtt);
+    CU_ASSERT_EQUAL(send_ctl->ctl_minrtt, XQC_MAX_UINT32_VALUE);
+
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/*
  * Happy path, as in RFC 9002 7.6.3: packets 2 to 8, sent over 70 ms, are
  * declared lost by the ACK of packet 9, with none acknowledged in between.
  * The ACK comes 2 ms after packet 9 was sent: the time since packet 8 was
@@ -2072,6 +2458,156 @@ xqc_test_effective_pto_count_bounds(void)
                     0);
 
     send_ctl->ctl_bytes_ack_eliciting_inflight[XQC_PNS_APP_DATA] = 0;
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/*
+ * PMTUD probes (RFC 9000 Section 14.4) that are larger than the path
+ * carries are lost, and only an ACK of a later packet declares them lost,
+ * so on an idle path they stay in flight. They arm no loss detection timer
+ * (xqc_send_ctl_on_packet_sent), so unlike the sends above they hide no
+ * PTO expiry. The packets go through xqc_send_ctl_on_packet_sent at the
+ * time of a fake clock, which the loss detection timer reads too.
+ */
+#define XQC_TEST_PROBE_PTO_T0   10000000
+
+static xqc_usec_t xqc_test_probe_pto_now;
+
+static xqc_usec_t
+xqc_test_probe_pto_clock(void)
+{
+    return xqc_test_probe_pto_now;
+}
+
+
+/* a packet sent on the path at t: a PMTUD probe, or a PING */
+static void
+xqc_test_probe_pto_send(xqc_connection_t *conn, xqc_packet_number_t pkt_num,
+    xqc_usec_t t, xqc_bool_t probe)
+{
+    xqc_path_ctx_t *path = conn->conn_initial_path;
+    xqc_send_queue_t *sq = conn->conn_send_queue;
+    xqc_packet_out_t *po = xqc_packet_out_get(sq);
+
+    CU_ASSERT_FATAL(po != NULL);
+    po->po_pkt.pkt_type = XQC_PTYPE_SHORT_HEADER;
+    po->po_pkt.pkt_pns  = XQC_PNS_APP_DATA;
+    po->po_pkt.pkt_num  = pkt_num;
+    po->po_path_id      = path->path_id;
+    po->po_sent_time    = t;
+    po->po_frame_types  = XQC_FRAME_BIT_PING;
+    po->po_used_size    = 100;
+    if (probe) {
+        po->po_frame_types |= XQC_FRAME_BIT_PADDING;
+        po->po_flag |= XQC_POF_PMTUD_PROBING;
+        po->po_used_size = 1416;
+    }
+
+    xqc_test_probe_pto_now = t;
+    xqc_send_ctl_on_packet_sent(path->path_send_ctl, path->path_pn_ctl, po, t);
+    xqc_send_queue_insert_unacked(po,
+        &sq->sndq_unacked_packets[XQC_PNS_APP_DATA], sq);
+}
+
+
+/*
+ * Happy path: on an idle path the PMTUD search sends a probe a second, each
+ * one too large for the path, and nothing else. The last of four goes out
+ * 3 s, 75 PTOs, after the first, with all of them in flight and none
+ * acknowledged, but no loss detection timer ran: the effective PTO count
+ * stays ctl_pto_count, 0, and the path keeps its class.
+ */
+void
+xqc_test_effective_pto_count_pmtud_probes_idle(void)
+{
+    xqc_timestamp_pt saved_clock = xqc_monotonic_timestamp;
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_FATAL(conn != NULL);
+    CU_ASSERT_FATAL(conn->conn_initial_path != NULL);
+
+    xqc_path_ctx_t *path = conn->conn_initial_path;
+    xqc_send_ctl_t *send_ctl = path->path_send_ctl;
+    CU_ASSERT_FATAL(xqc_test_effective_pto_setup(conn) == 40000);
+    path->app_path_status = XQC_APP_PATH_STATUS_AVAILABLE;
+    xqc_monotonic_timestamp = xqc_test_probe_pto_clock;
+
+    for (int i = 0; i < 4; i++) {
+        xqc_test_probe_pto_send(conn, 10 + i,
+                                XQC_TEST_PROBE_PTO_T0 + i * 1000000, XQC_TRUE);
+    }
+
+    /* in flight, as RFC 9000 Section 14.4 has them consume the window */
+    CU_ASSERT_EQUAL(send_ctl->ctl_bytes_ack_eliciting_inflight[
+                        XQC_PNS_APP_DATA], 4 * 1416);
+    CU_ASSERT_EQUAL(send_ctl->ctl_pto_count, 0);
+    CU_ASSERT_EQUAL(xqc_send_ctl_get_effective_pto_count(send_ctl), 0);
+    CU_ASSERT(xqc_path_get_perf_class(path) != XQC_PATH_CLASS_AVAILABLE_LOW);
+
+    xqc_monotonic_timestamp = saved_clock;
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/*
+ * Abnormal path: the path stops delivering while PMTUD probes sent long
+ * before are still in flight. The packets sent after them run the loss
+ * detection timer, and the expiries they hide count from the first of
+ * them, as on a path without probes: none at once, two after 6.5 PTOs and
+ * the third at 7, which demotes the path while ctl_pto_count is still 0.
+ * The ACK of the packets restores it.
+ */
+void
+xqc_test_effective_pto_count_silent_path_after_probes(void)
+{
+    xqc_timestamp_pt saved_clock = xqc_monotonic_timestamp;
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_FATAL(conn != NULL);
+    CU_ASSERT_FATAL(conn->conn_initial_path != NULL);
+
+    xqc_path_ctx_t *path = conn->conn_initial_path;
+    xqc_send_ctl_t *send_ctl = path->path_send_ctl;
+    xqc_usec_t pto = xqc_test_effective_pto_setup(conn);
+    CU_ASSERT_FATAL(pto == 40000);
+    xqc_monotonic_timestamp = xqc_test_probe_pto_clock;
+
+    for (int i = 0; i < 3; i++) {
+        xqc_test_probe_pto_send(conn, 10 + i,
+                                XQC_TEST_PROBE_PTO_T0 + i * 1000000, XQC_TRUE);
+    }
+
+    xqc_usec_t first = XQC_TEST_PROBE_PTO_T0 + 2500000;
+    xqc_test_probe_pto_send(conn, 13, first, XQC_FALSE);
+    CU_ASSERT_EQUAL(xqc_send_ctl_get_effective_pto_count(send_ctl), 0);
+
+    xqc_packet_number_t pn = 14;
+    for (int i = 1; i <= 13; i++) {
+        xqc_test_probe_pto_send(conn, pn++, first + i * pto / 2, XQC_FALSE);
+    }
+    CU_ASSERT_EQUAL(xqc_send_ctl_get_effective_pto_count(send_ctl), 2);
+
+    xqc_test_probe_pto_send(conn, pn, first + 7 * pto, XQC_FALSE);
+    CU_ASSERT_EQUAL(send_ctl->ctl_pto_count, 0);
+    CU_ASSERT_EQUAL(xqc_send_ctl_get_effective_pto_count(send_ctl), 3);
+
+    /* the peer acknowledges the packets, which leaves the probes lost */
+    xqc_ack_info_t ack_info;
+    memset(&ack_info, 0, sizeof(ack_info));
+    ack_info.pns = XQC_PNS_APP_DATA;
+    ack_info.path_id = path->path_id;
+    ack_info.n_ranges = 1;
+    ack_info.ranges[0].low = 13;
+    ack_info.ranges[0].high = pn;
+    ack_info.largest_acked = pn;
+
+    xqc_test_probe_pto_now = first + 7 * pto + 1000;
+    CU_ASSERT_EQUAL(xqc_send_ctl_on_ack_received(send_ctl, path->path_pn_ctl,
+                        conn->conn_send_queue, &ack_info,
+                        xqc_test_probe_pto_now, XQC_FALSE),
+                    XQC_OK);
+    CU_ASSERT_EQUAL(xqc_send_ctl_get_effective_pto_count(send_ctl), 0);
+
+    xqc_monotonic_timestamp = saved_clock;
     xqc_engine_destroy(conn->engine);
 }
 

@@ -587,7 +587,6 @@ static const char *const xqc_conn_flag_to_str[XQC_CONN_FLAG_SHIFT_NUM] = {
     [XQC_CONN_FLAG_SERVER_ACCEPT_SHIFT] = "SERVER_ACCEPT",
     [XQC_CONN_FLAG_RETRY_SENT_SHIFT] = "RETRY_PACKET_SENT",
     [XQC_CONN_FLAG_DESTROYING_SHIFT] = "DESTROYING",
-    [XQC_CONN_FLAG_DGRAM_WAIT_FOR_UNSENT_SHIFT] = "DGRAM_WAIT_FOR_UNSENT",
 };
 
 
@@ -2963,7 +2962,9 @@ xqc_path_send_burst_packets(xqc_connection_t *conn, xqc_path_ctx_t *path, int co
 
             /* check the anti-amplification limit, will allow a bit larger than 3x
              * received */
-            if (xqc_send_ctl_check_anti_amplification(send_ctl, total_bytes_to_send)) {
+            if (!xqc_send_ctl_amplification_allows(send_ctl, packet_out,
+                                                   total_bytes_to_send))
+            {
                 xqc_log(conn->log, XQC_LOG_INFO,
                         "|blocked by anti amplification "
                         "limit|total_sent:%ui|3*total_recv:%ui|",
@@ -3102,7 +3103,7 @@ xqc_path_send_packets(xqc_connection_t *conn, xqc_path_ctx_t *path, xqc_list_hea
         }
 
         /* check the anti-amplification limit, will allow a bit larger than 3x received */
-        if (xqc_send_ctl_check_anti_amplification(send_ctl, 0)) {
+        if (!xqc_send_ctl_amplification_allows(send_ctl, packet_out, 0)) {
             xqc_log(
                 conn->log, XQC_LOG_INFO,
                 "|blocked by anti amplification limit|total_sent:%ui|3*total_recv:%ui|",
