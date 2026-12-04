@@ -110,7 +110,7 @@ xqc_fuzz_udp_roundtrip(const uint8_t *data, size_t len)
         payload_len = XQC_FUZZ_OUT_MAX - 16;
     }
 
-    xqc_int_t rc = xqc_h3_ext_masque_frame_udp(out, sizeof(out), &written, stream_id,
+    xqc_int_t rc = xqc_h3_ext_masque_frame_udp(out, sizeof(out), &written, stream_id, 0,
                                                payload, payload_len);
     if (rc != XQC_OK) {
         return;

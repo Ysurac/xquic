@@ -64,7 +64,7 @@ masque_frame_udp_datagram(uint8_t *out, size_t outlen, uint64_t stream_id,
 {
     size_t written = 0;
     xqc_int_t rc =
-        xqc_h3_ext_masque_frame_udp(out, outlen, &written, stream_id, payload, paylen);
+        xqc_h3_ext_masque_frame_udp(out, outlen, &written, stream_id, 0, payload, paylen);
     return rc == XQC_OK ? written : 0;
 }
 
@@ -86,7 +86,7 @@ masque_unframe_udp_datagram(const uint8_t *buf, size_t buflen,
 static inline size_t
 masque_udp_mss(size_t mss, uint64_t stream_id)
 {
-    return xqc_h3_ext_masque_udp_mss(mss, stream_id);
+    return xqc_h3_ext_masque_udp_mss(mss, stream_id, 0);
 }
 
 /* ──────────────────────────────────────────────────────────── */

@@ -31,20 +31,21 @@
 /**
  * Frame a UDP payload into an HTTP Datagram buffer.
  *
- * Prepends [Quarter-Stream-ID : varint][Context-ID=0 : varint] to the payload.
+ * Prepends [Quarter-Stream-ID : varint][Context-ID : varint] to the payload.
  * Quarter-Stream-ID = stream_id / 4 (RFC 9297).
  *
  * @param out        output buffer
  * @param outlen     output buffer capacity
  * @param written    [out] total bytes written (0 on error)
  * @param stream_id  QUIC stream ID of the H3 request
+ * @param context_id Context ID, at most 2^62 - 1 (-XQC_EPARAM otherwise)
  * @param payload    raw UDP/IP payload (may be NULL if paylen == 0)
  * @param paylen     length of the payload
  * @return XQC_OK on success, negative error code on failure
  */
 xqc_int_t xqc_h3_ext_masque_frame_udp(uint8_t *out, size_t outlen, size_t *written,
-                                      uint64_t stream_id, const uint8_t *payload,
-                                      size_t paylen);
+                                      uint64_t stream_id, uint64_t context_id,
+                                      const uint8_t *payload, size_t paylen);
 
 /**
  * Unframe an HTTP Datagram received via QUIC DATAGRAM.
@@ -68,9 +69,11 @@ xqc_int_t xqc_h3_ext_masque_unframe_udp(const uint8_t *buf, size_t buflen,
  *
  * @param dgram_mss  the MSS from xqc_h3_ext_datagram_get_mss()
  * @param stream_id  the QUIC stream ID of the H3 request
- * @return maximum payload size, or 0 if MSS is too small
+ * @param context_id the Context ID the datagrams carry
+ * @return maximum payload size, or 0 if MSS is too small or context_id is above 2^62 - 1
  */
-size_t xqc_h3_ext_masque_udp_mss(size_t dgram_mss, uint64_t stream_id);
+size_t xqc_h3_ext_masque_udp_mss(size_t dgram_mss, uint64_t stream_id,
+                                 uint64_t context_id);
 
 
 /* ── Capsule Protocol (RFC 9297 Section 3.2) ── */

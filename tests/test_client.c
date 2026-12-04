@@ -2967,7 +2967,7 @@ xqc_client_masque_send_one_dgram(user_conn_t *user_conn)
     size_t frame_written = 0;
     xqc_int_t xret = xqc_h3_ext_masque_frame_udp(
         frame_buf, sizeof(frame_buf), &frame_written,
-        g_masque_stream_id, (const uint8_t *)payload, strlen(payload));
+        g_masque_stream_id, 0, (const uint8_t *)payload, strlen(payload));
     if (xret != XQC_OK) {
         printf("[masque-e2e] frame error: %d\n", xret);
         return -1;
