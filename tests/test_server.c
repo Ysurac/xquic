@@ -746,7 +746,7 @@ xqc_server_h3_ext_datagram_read_callback(xqc_h3_conn_t *conn, const void *data,
         uint8_t frame_buf[4096];
         size_t frame_written = 0;
         xret = xqc_h3_ext_masque_frame_udp(frame_buf, sizeof(frame_buf), &frame_written,
-                                           user_conn->masque_stream_id, payload,
+                                           user_conn->masque_stream_id, 0, payload,
                                            payload_len);
         if (xret != XQC_OK) {
             printf("[masque-proxy] re-frame error: %d\n", xret);

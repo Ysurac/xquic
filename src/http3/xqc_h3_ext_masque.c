@@ -15,7 +15,8 @@
 
 xqc_int_t
 xqc_h3_ext_masque_frame_udp(uint8_t *out, size_t outlen, size_t *written,
-                            uint64_t stream_id, const uint8_t *payload, size_t paylen)
+                            uint64_t stream_id, uint64_t context_id,
+                            const uint8_t *payload, size_t paylen)
 {
     if (out == NULL || written == NULL) {
         return -XQC_EPARAM;
@@ -26,9 +27,17 @@ xqc_h3_ext_masque_frame_udp(uint8_t *out, size_t outlen, size_t *written,
 
     *written = 0;
 
+    if (context_id > XQC_VINT_MAX) {
+        return -XQC_EPARAM;
+    }
+
     uint64_t quarter_id = stream_id / 4;
     size_t qid_len = xqc_put_varint_len(quarter_id);
-    size_t ctx_len = 1; /* context_id = 0 → 1 byte varint */
+    size_t ctx_len = xqc_put_varint_len(context_id);
+
+    if (paylen > outlen) {
+        return -XQC_ENOBUF;
+    }
     size_t total = qid_len + ctx_len + paylen;
 
     if (outlen < total) {
@@ -37,7 +46,7 @@ xqc_h3_ext_masque_frame_udp(uint8_t *out, size_t outlen, size_t *written,
 
     uint8_t *p = out;
     p = xqc_put_varint(p, quarter_id);
-    *p++ = 0x00; /* context_id = 0 */
+    p = xqc_put_varint(p, context_id);
     if (paylen > 0) {
         memcpy(p, payload, paylen);
     }
@@ -78,10 +87,13 @@ xqc_h3_ext_masque_unframe_udp(const uint8_t *buf, size_t buflen,
 }
 
 size_t
-xqc_h3_ext_masque_udp_mss(size_t dgram_mss, uint64_t stream_id)
+xqc_h3_ext_masque_udp_mss(size_t dgram_mss, uint64_t stream_id, uint64_t context_id)
 {
+    if (context_id > XQC_VINT_MAX) {
+        return 0;
+    }
     uint64_t quarter_id = stream_id / 4;
-    size_t overhead = xqc_put_varint_len(quarter_id) + 1; /* +1 for context_id=0 */
+    size_t overhead = xqc_put_varint_len(quarter_id) + xqc_put_varint_len(context_id);
     if (dgram_mss <= overhead) {
         return 0;
     }

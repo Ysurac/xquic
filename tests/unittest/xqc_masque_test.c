@@ -890,6 +890,84 @@ test_connect_ip_datagram_roundtrip(void)
     CU_ASSERT_EQUAL(masque_ip_checksum(dgram + pay_off + 20, 12), 0);
 }
 
+/* ── Context ID in the datagram framing ── */
+
+static void
+test_frame_ctx(void)
+{
+    const uint8_t pl[] = {0x45};
+    uint8_t out[32];
+    size_t w = 99;
+
+    /* context_id = 0 keeps the historical encoding */
+    CU_ASSERT_EQUAL(xqc_h3_ext_masque_frame_udp(out, sizeof(out), &w, 0, 0, pl, 1),
+                    XQC_OK);
+    CU_ASSERT_EQUAL(w, 3);
+    CU_ASSERT(memcmp(out, "\x00\x00\x45", 3) == 0);
+
+    CU_ASSERT_EQUAL(xqc_h3_ext_masque_frame_udp(out, sizeof(out), &w, 4, 2, pl, 1),
+                    XQC_OK);
+    CU_ASSERT_EQUAL(w, 3);
+    CU_ASSERT(memcmp(out, "\x01\x02\x45", 3) == 0);
+
+    CU_ASSERT_EQUAL(xqc_h3_ext_masque_frame_udp(out, sizeof(out), &w, 0, 64, pl, 1),
+                    XQC_OK);
+    CU_ASSERT_EQUAL(w, 4);
+    CU_ASSERT(memcmp(out, "\x00\x40\x40\x45", 4) == 0);
+
+    /* roundtrip across varint length boundaries */
+    const uint64_t ids[] = {0, 2, 63, 64, 16383, 16384};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        uint64_t qid, ctx;
+        const uint8_t *pp;
+        size_t pn;
+        CU_ASSERT_EQUAL(
+            xqc_h3_ext_masque_frame_udp(out, sizeof(out), &w, 8, ids[i], pl, 1), XQC_OK);
+        CU_ASSERT_EQUAL(xqc_h3_ext_masque_unframe_udp(out, w, &qid, &ctx, &pp, &pn),
+                        XQC_OK);
+        CU_ASSERT_EQUAL(qid, 2);
+        CU_ASSERT_EQUAL(ctx, ids[i]);
+        CU_ASSERT_EQUAL(pn, 1);
+        CU_ASSERT_EQUAL(pp[0], 0x45);
+    }
+
+    /* above 2^62 - 1 is not a varint */
+    w = 99;
+    CU_ASSERT_EQUAL(
+        xqc_h3_ext_masque_frame_udp(out, sizeof(out), &w, 0, 1ULL << 62, pl, 1),
+        -XQC_EPARAM);
+    CU_ASSERT_EQUAL(w, 0);
+}
+
+static void
+test_frame_len_overflow(void)
+{
+    const uint8_t pl[] = {0x45};
+    uint8_t out[8] = {0};
+    size_t w = 99;
+
+    CU_ASSERT_EQUAL(
+        xqc_h3_ext_masque_frame_udp(out, 0, &w, 0, 0, pl, SIZE_MAX - 1), -XQC_ENOBUF);
+    CU_ASSERT_EQUAL(w, 0);
+
+    w = 99;
+    CU_ASSERT_EQUAL(
+        xqc_h3_ext_masque_frame_udp(out, sizeof(out), &w, 0, 0, pl, SIZE_MAX - 1),
+        -XQC_ENOBUF);
+    CU_ASSERT_EQUAL(w, 0);
+    CU_ASSERT_EQUAL(out[0], 0);
+}
+
+static void
+test_mss_ctx(void)
+{
+    CU_ASSERT_EQUAL(xqc_h3_ext_masque_udp_mss(1200, 0, 0), 1198);
+    CU_ASSERT_EQUAL(xqc_h3_ext_masque_udp_mss(1200, 0, 63), 1198);
+    CU_ASSERT_EQUAL(xqc_h3_ext_masque_udp_mss(1200, 0, 64), 1197);
+    CU_ASSERT_EQUAL(xqc_h3_ext_masque_udp_mss(2, 0, 64), 0);
+    CU_ASSERT_EQUAL(xqc_h3_ext_masque_udp_mss(1200, 0, 1ULL << 62), 0);
+}
+
 /* ── Entry point ── */
 
 void
@@ -902,6 +980,9 @@ xqc_test_masque(void)
     test_udp_framing_errors();
     test_udp_framing_empty_payload();
     test_udp_mss();
+    test_frame_ctx();
+    test_frame_len_overflow();
+    test_mss_ctx();
     test_capsule_roundtrip();
     test_capsule_errors();
     test_capsule_chaining();
