@@ -1035,6 +1035,8 @@ main(int argc, char *argv[])
                         xqc_test_pmtud_split_skips_reset_stream)
         || !CU_add_test(pSuite, "xqc_test_pmtud_unneeded_rest_keeps_packet_count",
                         xqc_test_pmtud_unneeded_rest_keeps_packet_count)
+        || !CU_add_test(pSuite, "xqc_test_pmtud_blackhole_frees_unsent_oversize_packet",
+                        xqc_test_pmtud_blackhole_frees_unsent_oversize_packet)
         || !CU_add_test(pSuite, "xqc_test_pmtud_blackhole_above_conn_size_clamps_probe",
                         xqc_test_pmtud_blackhole_above_conn_size_clamps_probe)
         || !CU_add_test(pSuite, "xqc_test_pmtud_validating_path_not_in_mss",
@@ -1115,6 +1117,9 @@ main(int argc, char *argv[])
         || !CU_add_test(pSuite,
                         "xqc_test_send_ctl_indirect_ack_or_drop_keeps",
                         xqc_test_send_ctl_indirect_ack_or_drop_keeps)
+        || !CU_add_test(pSuite,
+                        "xqc_test_send_queue_remove_freed_packet_again",
+                        xqc_test_send_queue_remove_freed_packet_again)
         || !CU_add_test(pSuite, "xqc_test_effective_pto_count_pmtud_probes_idle",
                         xqc_test_effective_pto_count_pmtud_probes_idle)
         || !CU_add_test(pSuite, "xqc_test_effective_pto_count_silent_path_after_probes",

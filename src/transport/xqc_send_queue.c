@@ -85,6 +85,7 @@ xqc_send_queue_pre_destroy_packets_list(xqc_send_queue_t *send_queue, xqc_list_h
         packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
         xqc_list_del_init(pos);
         xqc_list_add_tail(pos, &send_queue->sndq_free_packets);
+        packet_out->po_flag |= XQC_POF_IN_FREE_LIST;
     }
 }
 
@@ -257,6 +258,7 @@ xqc_send_queue_insert_free(xqc_packet_out_t *po, xqc_list_head_t *head, xqc_send
     }
     xqc_send_queue_dgram_unsent_done(send_queue, po);
     xqc_list_add_tail(&po->po_list, head);
+    po->po_flag |= XQC_POF_IN_FREE_LIST;
     send_queue->sndq_packets_free++;
     send_queue->sndq_packets_used--;
 }
@@ -264,7 +266,10 @@ xqc_send_queue_insert_free(xqc_packet_out_t *po, xqc_list_head_t *head, xqc_send
 void
 xqc_send_queue_remove_free(xqc_list_head_t *pos, xqc_send_queue_t *send_queue)
 {
+    xqc_packet_out_t *po = xqc_list_entry(pos, xqc_packet_out_t, po_list);
+
     xqc_list_del_init(pos);
+    po->po_flag &= ~XQC_POF_IN_FREE_LIST;
     send_queue->sndq_packets_free--;
 }
 
