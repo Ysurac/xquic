@@ -14,6 +14,7 @@
 #include <CUnit/CUnit.h>
 #include <string.h>
 #include <arpa/inet.h>
+#include <openssl/err.h>
 #include "xquic/xquic.h"
 #include "src/common/xqc_time.h"
 #include "src/common/xqc_priority_q.h"
@@ -288,12 +289,40 @@ xqc_test_client_connect_active_queue_full(void)
     }
 }
 
+/*
+ * Each allocation that xqc_connect() makes on a client engine, and that a
+ * client's first Initial packet makes on a server engine, fails in turn:
+ * the creation fails, and once the engine is destroyed, nothing allocated
+ * since the engine was created is left.
+ *
+ * BoringSSL keeps the error that a failed allocation queues, with its text,
+ * in a per-thread queue until the next ERR_clear_error(): that queue is not
+ * the engine's, so each run clears it before the count ends.
+ */
 void
 xqc_test_conn_create_alloc_failures(void)
 {
-    /* client: every allocation of xqc_connect() in turn */
     long n;
+
+    /*
+     * The client's first Initial packet, replayed to each server engine
+     * below. Making it first also sets up what BoringSSL allocates once
+     * per thread and keeps, such as the state of its random number
+     * generator, which the counts below must not see; the first
+     * ERR_clear_error() sets up its error queue.
+     */
+    xqc_engine_t *client = xqc_test_af_engine(XQC_ENGINE_CLIENT);
+    CU_ASSERT_FATAL(client != NULL);
+    g_initial_len = 0;
+    CU_ASSERT_FATAL(xqc_test_af_connect(client) != NULL);
+    xqc_engine_main_logic(client);
+    CU_ASSERT_FATAL(g_initial_len > 0);
+    ERR_clear_error();
+
+    /* client: every allocation of xqc_connect() in turn */
     for (n = 1; n < 100000; n++) {
+        g_alloc_live = 0;
+        g_alloc_counting = 1;
         xqc_engine_t *engine = xqc_test_af_engine(XQC_ENGINE_CLIENT);
         CU_ASSERT_FATAL(engine != NULL);
         g_alloc_failed = 0;
@@ -305,20 +334,16 @@ xqc_test_conn_create_alloc_failures(void)
             CU_ASSERT(cid != NULL);
         }
         xqc_engine_destroy(engine);
+        ERR_clear_error();
+        g_alloc_counting = 0;
+        CU_ASSERT_EQUAL(g_alloc_live, 0);
         if (!g_alloc_failed) {
             break;
         }
     }
     CU_ASSERT(n > 1);
 
-    /* server: every allocation made for a client's first Initial packet */
-    xqc_engine_t *client = xqc_test_af_engine(XQC_ENGINE_CLIENT);
-    CU_ASSERT_FATAL(client != NULL);
-    g_initial_len = 0;
-    CU_ASSERT_FATAL(xqc_test_af_connect(client) != NULL);
-    xqc_engine_main_logic(client);
-    CU_ASSERT_FATAL(g_initial_len > 0);
-
+    /* server: every allocation made for the client's first Initial packet */
     struct sockaddr_in local, peer;
     memset(&local, 0, sizeof(local));
     local.sin_family = AF_INET;
@@ -328,18 +353,27 @@ xqc_test_conn_create_alloc_failures(void)
     peer.sin_port = htons(5555);
 
     for (n = 1; n < 100000; n++) {
+        /* header protection is removed in place: replay an intact copy */
+        unsigned char initial[sizeof(g_initial)];
+        memcpy(initial, g_initial, g_initial_len);
+
+        g_alloc_live = 0;
+        g_alloc_counting = 1;
         xqc_engine_t *server = xqc_test_af_engine(XQC_ENGINE_SERVER);
         CU_ASSERT_FATAL(server != NULL);
         g_alloc_failed = 0;
         g_alloc_fail_at = n;
         g_alloc_count = 0;
-        xqc_engine_packet_process(server, g_initial, g_initial_len,
+        xqc_engine_packet_process(server, initial, g_initial_len,
                                   (struct sockaddr *)&local, sizeof(local),
                                   (struct sockaddr *)&peer, sizeof(peer),
                                   xqc_monotonic_timestamp(), NULL);
         xqc_engine_main_logic(server);
         g_alloc_count = -1;
         xqc_engine_destroy(server);
+        ERR_clear_error();
+        g_alloc_counting = 0;
+        CU_ASSERT_EQUAL(g_alloc_live, 0);
         if (!g_alloc_failed) {
             break;
         }
