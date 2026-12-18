@@ -51,10 +51,9 @@
  *   (wlb_flow_expire).  A blackholed path is handed nothing that could be
  *   ACKed, so one PING per WLB_EVICTED_PROBE_INTERVAL_US is sent on it as a
  *   probe (wlb_probe_evicted_paths).  When a path returns after a loss,
- *   every pin is wiped and, for WLB_RECOVERY_UNPIN_GRACE_US, existing pins
- *   are not honoured: each packet re-pins its flow, onto the returned path
- *   when that path can send.  The wipe is gated on ever_lost_path so that a
- *   secondary path coming up during initial setup does not trigger it.
+ *   pins are kept and rebalanced by weight (wlb_recovery_rebalance).  This
+ *   is gated on ever_lost_path so that a secondary path coming up during
+ *   initial setup does not trigger it.
  *
  * Standby paths:
  *   A standby path (PATH_STATUS_BACKUP, draft-ietf-quic-multipath-21) is
@@ -114,7 +113,6 @@
 #define WLB_FLOW_EXPIRE_US    (60ULL * 1000000)  /* 60 s idle expiry */
 #define WLB_LOSS_EVICT_THRESH 0.02  /* evict flows from paths with loss >= 2% (BBR2+ aligned) */
 #define WLB_PTO_EVICT_THRESH  3    /* evict flows from paths with >= 3 consecutive PTOs (~500ms) */
-#define WLB_RECOVERY_UNPIN_GRACE_US (1000ULL * 1000) /* 1s temporary unpin after path recovery */
 #define WLB_NO_PATH_ID UINT64_MAX
 #define WLB_WARMUP_ACK_BYTES  (1024ULL * 1024)
 #define WLB_WARMUP_ACTIVE_US  (3ULL * 1000000)
@@ -137,6 +135,18 @@
 /* Window for the per-path floor of smoothed RTT, the queue-free reference
  * for the estimate credit. */
 #define WLB_SRTT_FLOOR_WIN_US (10ULL * 1000000)
+
+/* Gaps between the rebalance passes that follow a path's return.  The
+ * returned path's weight is measured only once it carries traffic, so one
+ * pass is not enough. */
+static const uint64_t wlb_rebalance_gap_us[] = {
+    1000000, 1000000, 2000000, 4000000
+};
+#define WLB_REBALANCE_PASSES \
+    (1 + sizeof(wlb_rebalance_gap_us) / sizeof(wlb_rebalance_gap_us[0]))
+/* Margin of a move, in quarter flows: above 4, so that equal paths do not
+ * trade a flow. */
+#define WLB_REBALANCE_GAP_QUARTERS 5
 
 /*
  * Tombstone marker for deleted flow table entries.
@@ -187,15 +197,15 @@ typedef struct {
     uint64_t             last_healthy_path_ids[WLB_MAX_PATHS];
     int                  last_healthy_path_ids_n;
     int                  force_refresh_paths; /* path set changed: rebuild WRR cache */
-    uint64_t             recovery_unpin_until_us; /* temporarily disable TCP pinning after recovery */
-    uint64_t             recovery_prefer_path_id; /* newly recovered path to prefer for first re-pin */
+    uint64_t             rebalance_at_us;   /* next rebalance pass is due */
+    unsigned             rebalance_left;    /* passes still to run */
+    uint64_t             returned_path_id;  /* path that returned */
     uint64_t             last_evicted_probe_us;
     uint64_t             next_evicted_probe_path; /* round-robin cursor */
     /* Set once a previously-healthy path has been observed as unhealthy. Gates
      * the "newly appeared path = recovery" heuristic so the heuristic does not
      * fire during initial multi-path setup (e.g. secondary path coming up
-     * after handshake), which otherwise wipes the freshly-established pin and
-     * re-pins all TCP flows to the just-added — possibly narrow — path. */
+     * after handshake). */
     xqc_bool_t           ever_lost_path;
     /* Standby paths held back for this call (see wlb_path_standby_held).
      * Rebuilt at the start of every xqc_wlb_scheduler_get_path call and only
@@ -210,6 +220,12 @@ static xqc_bool_t wlb_path_standby_held(xqc_wlb_scheduler_t *s,
 static xqc_path_ctx_t *wlb_find_path_ctx(xqc_wlb_scheduler_t *s,
                                          xqc_connection_t *conn,
                                          uint64_t path_id);
+
+static xqc_bool_t
+wlb_path_lossy(xqc_path_ctx_t *path)
+{
+    return xqc_path_recent_loss_rate(path) / 100.0 >= WLB_LOSS_EVICT_THRESH;
+}
 
 /* ================================================================
  *  Flow table helpers
@@ -299,12 +315,10 @@ wlb_flow_insert(xqc_wlb_scheduler_t *s, uint32_t hash, uint64_t path_id, uint64_
  * Uses tombstones (not zero) to preserve open-addressing probe chains.
  *
  * Recovery detection compares the healthy path set with the previous
- * sweep's.  It only raises flags (force_refresh_paths, the recovery grace
- * window and the preferred path); s->paths is rebuilt by the caller.
+ * sweep's.  It only raises flags (force_refresh_paths and the rebalance
+ * passes); s->paths is rebuilt and the pins are rebalanced by the caller.
  *
  * Eviction triggers:
- *   0. A path returned after a loss (has_new_path): every entry is wiped so
- *      flows can re-pin onto the restored capacity
  *   1. Idle for > 60 seconds
  *   2. Pinned path is no longer schedulable: removed, not ACTIVE, frozen,
  *      socket error, or blackholed (>= WLB_PTO_EVICT_THRESH PTOs)
@@ -358,8 +372,8 @@ wlb_flow_expire(xqc_wlb_scheduler_t *s, uint64_t now_us, xqc_connection_t *conn)
             active_healthy_ids[active_healthy_ids_n++] = scan_path->path_id;
         }
     }
-    /* Detect any newly appeared healthy path_id first so recovery-prefer can
-     * target a concrete path even when count-based detection also fires. */
+    /* Detect any newly appeared healthy path_id: a path replaced by another
+     * leaves the count as it was. */
     if (s->last_healthy_path_ids_n > 0) {
         for (int i = 0; i < active_healthy_ids_n; i++) {
             xqc_bool_t seen = XQC_FALSE;
@@ -371,7 +385,7 @@ wlb_flow_expire(xqc_wlb_scheduler_t *s, uint64_t now_us, xqc_connection_t *conn)
             }
             if (!seen) {
                 newly_seen_path_id = active_healthy_ids[i];
-                break; /* one path is enough as recovery hint */
+                break; /* one is enough to know the set changed */
             }
         }
     }
@@ -380,8 +394,7 @@ wlb_flow_expire(xqc_wlb_scheduler_t *s, uint64_t now_us, xqc_connection_t *conn)
      * active set. This latches ever_lost_path so the "newly appeared path =
      * recovery" heuristic below is enabled only after a real failover. Without
      * this gate the heuristic also fires for initial setup (e.g. secondary
-     * path comes up some hundreds of ms after handshake) and wipes the
-     * just-established pin onto the freshly-added — possibly narrow — path. */
+     * path comes up some hundreds of ms after handshake). */
     if (!s->ever_lost_path) {
         if (s->last_healthy_paths > 0
             && active_healthy_paths < s->last_healthy_paths)
@@ -406,9 +419,9 @@ wlb_flow_expire(xqc_wlb_scheduler_t *s, uint64_t now_us, xqc_connection_t *conn)
 
     /* Detect path-count increase independently of ever_lost_path. We always
      * want s->paths to reflect the current active set so wlb_pick_pin_path's
-     * RR distribution can include newly-added paths. The wipe/grace behavior
-     * (below) remains gated on ever_lost_path, so initial multi-path setup
-     * never wipes freshly-established pins. */
+     * RR distribution can include newly-added paths. The rebalance (below)
+     * remains gated on ever_lost_path, so initial multi-path setup never
+     * moves freshly-established pins. */
     xqc_bool_t path_count_increased =
         (s->last_healthy_paths > 0 && active_healthy_paths > s->last_healthy_paths);
 
@@ -434,24 +447,22 @@ wlb_flow_expire(xqc_wlb_scheduler_t *s, uint64_t now_us, xqc_connection_t *conn)
         s->force_refresh_paths = 1;
     }
     if (has_new_path) {
-        /* Wipe + grace only on real recovery, i.e. once ever_lost_path is
-         * set: a secondary path coming up during initial setup must not
-         * wipe fresh pins. */
-        s->recovery_unpin_until_us = now_us + WLB_RECOVERY_UNPIN_GRACE_US;
-    }
-
-    if (has_new_path) {
+        s->rebalance_at_us = now_us;
+        s->rebalance_left = WLB_REBALANCE_PASSES;
+        s->returned_path_id = newly_seen_path_id;
         if (newly_seen_path_id != WLB_NO_PATH_ID) {
-            s->recovery_prefer_path_id = newly_seen_path_id;
             xqc_log(conn->log, XQC_LOG_INFO,
                     "|wlb|recovery_detected|new_path_id:%ui|healthy_prev:%d|healthy_now:%d|",
                     (unsigned)newly_seen_path_id, s->last_healthy_paths, active_healthy_paths);
         } else {
-            s->recovery_prefer_path_id = WLB_NO_PATH_ID;
             xqc_log(conn->log, XQC_LOG_INFO,
                     "|wlb|recovery_detected|healthy_prev:%d|healthy_now:%d|",
                     s->last_healthy_paths, active_healthy_paths);
         }
+    }
+
+    if (active_healthy_paths < 2) {
+        s->rebalance_left = 0;      /* one path: nothing to rebalance */
     }
 
     s->last_healthy_paths = active_healthy_paths;
@@ -463,13 +474,6 @@ wlb_flow_expire(xqc_wlb_scheduler_t *s, uint64_t now_us, xqc_connection_t *conn)
     for (int i = 0; i < WLB_FLOW_TABLE_SIZE; i++) {
         wlb_flow_entry_t *e = &s->flows[i];
         if (e->hash == 0 || e->hash == WLB_FLOW_TOMBSTONE) {
-            continue;
-        }
-
-        if (has_new_path) {
-            /* Re-pin active flows after path recovery so throughput can climb
-             * back to the restored path capacity without waiting for idle/loss. */
-            e->hash = WLB_FLOW_TOMBSTONE;
             continue;
         }
 
@@ -489,8 +493,7 @@ wlb_flow_expire(xqc_wlb_scheduler_t *s, uint64_t now_us, xqc_connection_t *conn)
         }
 
         /* Loss-triggered eviction: move flows off paths with high loss */
-        double loss = xqc_path_recent_loss_rate(path) / 100.0;
-        if (loss >= WLB_LOSS_EVICT_THRESH) {
+        if (wlb_path_lossy(path)) {
             e->hash = WLB_FLOW_TOMBSTONE;
         }
     }
@@ -924,8 +927,8 @@ wlb_start_round(xqc_wlb_scheduler_t *s)
      * would never be reached, never carry payload, and never leave warm-up.
      * Sizing the round to the path count removes that for WRR traffic.
      *
-     * It does NOT remove it in general: a pinned flow hit, a recovery-prefer
-     * pin and the single-path fast path each spend one round_remaining in
+     * It does NOT remove it in general: a pinned flow hit and the
+     * single-path fast path each spend one round_remaining in
      * wlb_note_payload_activity without advancing any deficit, so a workload
      * mixing pinned datagrams with unpinned ones can still end a round
      * early. Closing that means either not charging pinned hits to the
@@ -982,6 +985,127 @@ wlb_pick_pin_path(xqc_wlb_scheduler_t *s, xqc_connection_t *conn)
         return s->paths[best].path_id;
     }
     return WLB_NO_PATH_ID;
+}
+
+static int
+wlb_path_index(xqc_wlb_scheduler_t *s, uint64_t path_id)
+{
+    for (int i = 0; i < s->n_paths; i++) {
+        if (s->paths[i].path_id == path_id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static xqc_bool_t
+wlb_flow_active(const wlb_flow_entry_t *e, uint64_t now_us)
+{
+    return e->hash != 0 && e->hash != WLB_FLOW_TOMBSTONE
+           && now_us - e->last_ts <= WLB_ACTIVE_GAP_MAX_US;
+}
+
+/**
+ * Rebalance pins after a path returned (armed by wlb_flow_expire).
+ *
+ * A flow moves from a path that holds more active flows than its share by
+ * weight to the path furthest under its share.  The returned path gets one
+ * flow whatever its weight, once: without a flow it is never measured.
+ */
+static void
+wlb_recovery_rebalance(xqc_wlb_scheduler_t *s, xqc_connection_t *conn,
+    uint64_t now_us, const wlb_flow_entry_t *sender)
+{
+    /* Flows held beyond the share, in units of 1 / total_weight flow. */
+    int64_t over[WLB_MAX_PATHS];
+    int pins[WLB_MAX_PATHS];
+    xqc_bool_t lossy[WLB_MAX_PATHS];
+    int unmeasured = -1;
+    int64_t total_weight = 0;
+    uint64_t active = 0, moved = 0;
+
+    if (s->rebalance_left == 0 || now_us < s->rebalance_at_us) {
+        return;
+    }
+
+    for (int j = 0; j < s->n_paths; j++) {
+        xqc_path_ctx_t *path = wlb_find_path_ctx(s, conn, s->paths[j].path_id);
+        lossy[j] = path == NULL || wlb_path_lossy(path);
+        pins[j] = 0;
+        total_weight += (int64_t)s->paths[j].weight;
+    }
+    for (int i = 0; i < WLB_FLOW_TABLE_SIZE; i++) {
+        const wlb_flow_entry_t *e = &s->flows[i];
+        if (e != sender && !wlb_flow_active(e, now_us)) {
+            continue;
+        }
+        int j = wlb_path_index(s, e->path_id);
+        if (j >= 0) {
+            pins[j]++;
+            active++;
+        }
+    }
+    for (int j = 0; j < s->n_paths; j++) {
+        over[j] = (int64_t)pins[j] * total_weight
+                  - (int64_t)active * (int64_t)s->paths[j].weight;
+    }
+
+    int returned = wlb_path_index(s, s->returned_path_id);
+    if (returned < 0 || !lossy[returned]) {
+        s->returned_path_id = WLB_NO_PATH_ID;
+        if (returned >= 0 && pins[returned] == 0) {
+            unmeasured = returned;
+        }
+    }
+
+    for (int i = 0; i < WLB_FLOW_TABLE_SIZE; i++) {
+        wlb_flow_entry_t *e = &s->flows[i];
+        if (e != sender && !wlb_flow_active(e, now_us)) {
+            continue;
+        }
+        int from = wlb_path_index(s, e->path_id);
+        if (from < 0) {
+            continue;   /* its next packet drops this pin and pins anew */
+        }
+        if (over[from] <= 0) {
+            continue;
+        }
+        int to = unmeasured;
+        if (to < 0) {
+            for (int j = 0; j < s->n_paths; j++) {
+                if (!lossy[j] && (to < 0 || over[j] < over[to])) {
+                    to = j;
+                }
+            }
+        }
+        if (to < 0) {
+            continue;
+        }
+        if (to == unmeasured) {
+            unmeasured = -1;
+            s->rebalance_left = WLB_REBALANCE_PASSES;
+
+        } else if (4 * (over[from] - over[to])
+                   <= WLB_REBALANCE_GAP_QUARTERS * total_weight)
+        {
+            continue;
+        }
+        over[from] -= total_weight;
+        over[to] += total_weight;
+        e->path_id = s->paths[to].path_id;
+        moved++;
+    }
+
+    s->rebalance_left--;
+    if (s->rebalance_left > 0) {
+        s->rebalance_at_us = now_us
+            + wlb_rebalance_gap_us[WLB_REBALANCE_PASSES - 1
+                                   - s->rebalance_left];
+    }
+
+    xqc_log(conn->log, XQC_LOG_INFO,
+            "|wlb|recovery_rebalance|active:%ui|moved:%ui|left:%ui|",
+            active, moved, (uint64_t)s->rebalance_left);
 }
 
 /**
@@ -1114,7 +1238,6 @@ xqc_wlb_scheduler_init(void *scheduler, xqc_log_t *log, xqc_scheduler_params_t *
     xqc_wlb_scheduler_t *s = (xqc_wlb_scheduler_t *)scheduler;
     memset(s, 0, sizeof(*s));
     s->log = log;
-    s->recovery_prefer_path_id = WLB_NO_PATH_ID;
 }
 
 static void
@@ -1335,18 +1458,6 @@ xqc_wlb_scheduler_get_path(void *scheduler,
 
     uint64_t now_us = xqc_monotonic_timestamp();
 
-    /* After path recovery, allow a brief per-packet WRR phase so existing TCP
-     * flows don't immediately re-pin to the surviving path before the restored
-     * path accumulates sendability/weight signal. */
-    xqc_bool_t in_recovery_grace =
-        (pin_flow && s->recovery_unpin_until_us != 0 && now_us < s->recovery_unpin_until_us);
-    if (in_recovery_grace) {
-        xqc_log(conn->log, XQC_LOG_INFO,
-                "|wlb|recovery_grace|flow:%ui|remain_ms:%ui|",
-                packet_out->po_flow_hash,
-                (unsigned)((s->recovery_unpin_until_us - now_us) / 1000));
-    }
-
     if (pin_flow) {
         wlb_flow_expire(s, now_us, conn);
     }
@@ -1376,12 +1487,13 @@ xqc_wlb_scheduler_get_path(void *scheduler,
         s->force_refresh_paths = 0;
     }
 
-    /* Flow table lookup — reuse existing flow→path pinning (TCP only).
-     * During recovery grace, skip flow-hit fast path so the flow can be
-     * re-evaluated (and potentially steered to the recovered path). */
-    if (pin_flow && !in_recovery_grace) {
+    /* Flow table lookup — reuse existing flow→path pinning (TCP only). */
+    if (pin_flow) {
         wlb_flow_entry_t *entry = wlb_flow_lookup(s, packet_out->po_flow_hash);
         if (entry) {
+            /* may move this flow's pin */
+            wlb_recovery_rebalance(s, conn, now_us, entry);
+
             xqc_path_ctx_t *path = wlb_find_path_ctx(s, conn, entry->path_id);
 
             /* Drop a pin whose path can no longer carry payload -- removed,
@@ -1395,8 +1507,8 @@ xqc_wlb_scheduler_get_path(void *scheduler,
              * wlb_flow_expire sweep matters when the failure leaves a single
              * usable path: that branch returns before reaching the re-pin
              * below, so the stale entry would otherwise survive, and a path
-             * that heals within the same second would be pinned straight
-             * back with no recovery grace. */
+             * that heals within the same second would take the flow
+             * straight back, before it has been measured again. */
             if (path == NULL) {
                 xqc_log(conn->log, XQC_LOG_INFO,
                         "|wlb|flow_evict|reason:unusable|flow:%ui|path:%ui|",
@@ -1423,22 +1535,6 @@ xqc_wlb_scheduler_get_path(void *scheduler,
         }
     }
 
-    /* Recovery hint: when a path has just returned, prefer it for the first
-     * re-pin of a flow that currently has no usable pin. This helps the heavy
-     * surviving-path flow migrate back instead of immediately re-pinning to the
-     * already-hot path. */
-    if (pin_flow && in_recovery_grace && s->recovery_prefer_path_id != WLB_NO_PATH_ID) {
-        xqc_path_ctx_t *rpath = wlb_find_path_ctx(s, conn, s->recovery_prefer_path_id);
-        if (rpath && xqc_scheduler_check_path_can_send(rpath, packet_out, check_cwnd)) {
-            wlb_flow_insert(s, packet_out->po_flow_hash, rpath->path_id, now_us);
-            xqc_log(conn->log, XQC_LOG_INFO,
-                    "|wlb|recovery_prefer|flow:%ui|path:%ui|",
-                    packet_out->po_flow_hash, rpath->path_id);
-            wlb_note_payload_activity(s, rpath->path_id, now_us, XQC_TRUE);
-            return rpath;
-        }
-    }
-
     if (s->n_paths == 0) {
         return wlb_minrtt_fallback(s, conn, packet_out, check_cwnd, reinject, cc_blocked);
     }
@@ -1452,7 +1548,7 @@ xqc_wlb_scheduler_get_path(void *scheduler,
              * lookup and goes through wlb_pick_pin_path for weighted
              * distribution. Pinning here would lock all early flows to
              * paths[0] permanently (the ever_lost_path gate withholds the
-             * wipe that would otherwise rescue them). */
+             * rebalance that would otherwise move them). */
             wlb_note_payload_activity(s, path->path_id, now_us, XQC_TRUE);
             return path;
         }
