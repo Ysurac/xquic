@@ -180,7 +180,14 @@ xqc_test_datagram_unsent_delay_cap()
     xqc_connection_t *conn = test_engine_connect();
     CU_ASSERT_FATAL(conn != NULL);
 
-    conn->conn_flag |= XQC_CONN_FLAG_CAN_SEND_1RTT | XQC_CONN_FLAG_TICKING;
+    /*
+     * Queued for the engine to run, as a write leaves it: with
+     * defer_send_flush, the datagrams below wait there unsent.
+     */
+    xqc_engine_remove_wakeup_queue(conn->engine, conn);
+    CU_ASSERT_FATAL(xqc_engine_add_active_queue(conn->engine, conn) == XQC_OK);
+
+    conn->conn_flag |= XQC_CONN_FLAG_CAN_SEND_1RTT;
     conn->conn_settings.defer_send_flush = 1;
     conn->conn_settings.max_dgram_unsent_packets = 1024;
     conn->conn_settings.max_dgram_unsent_delay_ms = 50;
@@ -207,7 +214,6 @@ xqc_test_datagram_unsent_delay_cap()
     ret = xqc_datagram_send(conn, data, sizeof(data), &dgram_id, XQC_DATA_QOS_HIGH);
     CU_ASSERT_EQUAL(ret, XQC_OK);
 
-    conn->conn_flag &= ~XQC_CONN_FLAG_TICKING;
     xqc_engine_destroy(conn->engine);
 }
 
