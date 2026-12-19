@@ -140,6 +140,12 @@ void xqc_test_send_ctl_indirect_ack_or_drop_releases(void);
 void xqc_test_send_ctl_indirect_ack_or_drop_keeps(void);
 
 /*
+ * xqc_send_queue_maybe_remove_unacked() on a packet already back in the
+ * free list does nothing.
+ */
+void xqc_test_send_queue_remove_freed_packet_again(void);
+
+/*
  * PMTUD probes arm no loss detection timer, so they hide no PTO expiry:
  * with only probes in flight, the effective PTO count is ctl_pto_count,
  * and the expiries hidden by the packets sent after them count from the

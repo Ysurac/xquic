@@ -590,16 +590,20 @@ xqc_send_queue_maybe_remove_unacked(xqc_packet_out_t *packet_out, xqc_send_queue
      * xqc_send_ctl_indirectly_ack_or_drop_po() when its origin gets acked
      * on another path (treating this still-pending replica as indirectly
      * acked), and again later via the normal ack-processing loop when the
-     * replica's own copy is genuinely acked by the peer. Neither list-
-     * membership flag is set once the first call has already run this
-     * function to completion, so a second call must be a no-op: acting on
-     * it again would decrement po_origin_ref_cnt an extra time and insert
-     * this packet_out into sndq_free_packets a second time while it is
-     * still linked in from the first insertion, corrupting the free list
-     * into a cycle (observed as a livelock: the corrupted list makes
-     * xqc_list_for_each_safe() elsewhere spin over the same few nodes
-     * forever). */
-    if (!(packet_out->po_flag & (XQC_POF_IN_UNACK_LIST | XQC_POF_IN_PATH_BUF_LIST))) {
+     * replica's own copy is genuinely acked by the peer. A second call must
+     * be a no-op: acting on it again would decrement po_origin_ref_cnt an
+     * extra time and insert this packet_out into sndq_free_packets a second
+     * time while it is still linked in from the first insertion, corrupting
+     * the free list into a cycle (observed as a livelock: the corrupted list
+     * makes xqc_list_for_each_safe() elsewhere spin over the same few nodes
+     * forever).
+     *
+     * Test the free list itself, not the absence of XQC_POF_IN_UNACK_LIST
+     * and XQC_POF_IN_PATH_BUF_LIST: a packet still waiting in
+     * sndq_send_packets, sndq_send_packets_high_pri or sndq_lost_packets has
+     * neither flag either, and xqc_conn_pmtud_drop_unsent() frees the ones
+     * that a PMTUD black hole made too large through this function. */
+    if (packet_out->po_flag & XQC_POF_IN_FREE_LIST) {
         return;
     }
 

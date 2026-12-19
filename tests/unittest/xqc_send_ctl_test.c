@@ -2924,3 +2924,41 @@ xqc_test_send_ctl_indirect_ack_or_drop_keeps(void)
 
     xqc_engine_destroy(conn->engine);
 }
+
+/*
+ * A copy that xqc_send_queue_maybe_remove_unacked() already put back in the
+ * free list is left alone by a second call, as a redundant-scheduler replica
+ * released twice is: it is not counted as freed twice, and its original
+ * gets one reference back, not two.
+ */
+void
+xqc_test_send_queue_remove_freed_packet_again(void)
+{
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_FATAL(conn != NULL);
+    CU_ASSERT_FATAL(conn->conn_initial_path != NULL);
+    xqc_send_queue_t *sq = conn->conn_send_queue;
+
+    xqc_packet_out_t *origin = xqc_test_send_ctl_seed_lost_packet(conn, 1, 1);
+    CU_ASSERT_FATAL(origin != NULL);
+    origin->po_flag &= ~XQC_POF_IN_FLIGHT;
+    xqc_packet_out_t *copy1 = xqc_test_send_ctl_sent_copy(conn, origin);
+    xqc_packet_out_t *copy2 = xqc_test_send_ctl_sent_copy(conn, origin);
+    CU_ASSERT_FATAL(copy1 != NULL && copy2 != NULL);
+    CU_ASSERT_FATAL(origin->po_origin_ref_cnt == 2);
+
+    xqc_send_queue_maybe_remove_unacked(copy1, sq, NULL);
+    CU_ASSERT(!xqc_test_send_ctl_is_unacked(conn, copy1));
+    CU_ASSERT_EQUAL(origin->po_origin_ref_cnt, 1);
+    uint64_t used = sq->sndq_packets_used;
+    uint64_t freed = sq->sndq_packets_free;
+
+    xqc_send_queue_maybe_remove_unacked(copy1, sq, NULL);
+    CU_ASSERT_EQUAL(sq->sndq_packets_used, used);
+    CU_ASSERT_EQUAL(sq->sndq_packets_free, freed);
+    CU_ASSERT_EQUAL(origin->po_origin_ref_cnt, 1);
+    CU_ASSERT(xqc_test_send_ctl_is_unacked(conn, origin));
+    CU_ASSERT(xqc_test_send_ctl_is_unacked(conn, copy2));
+
+    xqc_engine_destroy(conn->engine);
+}
