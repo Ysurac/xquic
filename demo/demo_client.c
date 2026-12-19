@@ -2770,6 +2770,7 @@ xqc_demo_cli_h3_conn_close_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid, 
     DEBUG;
     xqc_demo_cli_user_conn_t *user_conn = (xqc_demo_cli_user_conn_t *)user_data;
     xqc_conn_stats_t stats = xqc_conn_get_stats(user_conn->ctx->engine, cid);
+    free(stats.paths_info);      /* caller-owned, unused here */
     printf("send_count:%u, lost_count:%u, tlp_count:%u, recv_count:%u, srtt:%"PRIu64" "
            "standby_bytes:%"PRIu64", total_bytes:%"PRIu64" "
            "early_data_flag:%d, conn_err:%d, acked_max_mtu %u, ack_info:%s, conn_info:%s\n", 
@@ -2790,6 +2791,7 @@ xqc_demo_cli_h3_conn_handshake_finished(xqc_h3_conn_t *h3_conn, void *user_data)
     DEBUG;
     xqc_demo_cli_user_conn_t *user_conn = (xqc_demo_cli_user_conn_t *) user_data;
     xqc_conn_stats_t stats = xqc_conn_get_stats(user_conn->ctx->engine, &user_conn->cid);
+    free(stats.paths_info);      /* caller-owned, unused here */
     printf("0rtt_flag:%d\n", stats.early_data_flag);
 
 #ifdef XQC_ENABLE_WEBTRANSPORT
