@@ -1010,7 +1010,10 @@ wlb_flow_active(const wlb_flow_entry_t *e, uint64_t now_us)
  *
  * A flow moves from a path that holds more active flows than its share by
  * weight to the path furthest under its share.  The returned path gets one
- * flow whatever its weight, once: without a flow it is never measured.
+ * flow whatever its weight, once: without a flow it is never measured.  A
+ * flow pinned to it by weight between its return and the sweep that saw the
+ * return has not carried enough to measure it either, so the path keeps one
+ * such flow in that pass, and the passes start over as when it is given one.
  */
 static void
 wlb_recovery_rebalance(xqc_wlb_scheduler_t *s, xqc_connection_t *conn,
@@ -1021,6 +1024,7 @@ wlb_recovery_rebalance(xqc_wlb_scheduler_t *s, xqc_connection_t *conn,
     int pins[WLB_MAX_PATHS];
     xqc_bool_t lossy[WLB_MAX_PATHS];
     int unmeasured = -1;
+    int kept = -1;
     int64_t total_weight = 0;
     uint64_t active = 0, moved = 0;
 
@@ -1055,6 +1059,10 @@ wlb_recovery_rebalance(xqc_wlb_scheduler_t *s, xqc_connection_t *conn,
         s->returned_path_id = WLB_NO_PATH_ID;
         if (returned >= 0 && pins[returned] == 0) {
             unmeasured = returned;
+
+        } else if (returned >= 0) {
+            kept = returned;
+            s->rebalance_left = WLB_REBALANCE_PASSES;
         }
     }
 
@@ -1066,6 +1074,10 @@ wlb_recovery_rebalance(xqc_wlb_scheduler_t *s, xqc_connection_t *conn,
         int from = wlb_path_index(s, e->path_id);
         if (from < 0) {
             continue;   /* its next packet drops this pin and pins anew */
+        }
+        if (from == kept) {
+            kept = -1;  /* the flow the returned path keeps */
+            continue;
         }
         if (over[from] <= 0) {
             continue;

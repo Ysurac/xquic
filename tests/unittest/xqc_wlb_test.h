@@ -39,6 +39,11 @@ void xqc_test_wlb_recovery_wide_return_takes_lone_flow(void);
 void xqc_test_wlb_recovery_equal_paths_split_again(void);
 void xqc_test_wlb_recovery_lossy_return_gets_no_flow(void);
 
+/* A flow pinned to the returned path before the sweep saw the return stays
+ * there through the first pass; the path's measured weight decides after. */
+void xqc_test_wlb_recovery_return_keeps_repinned_flow(void);
+void xqc_test_wlb_recovery_queued_return_sheds_flow(void);
+
 /* rev6: the n_paths==1 single-path fast path must NOT pin the flow.
  * Otherwise when a secondary path appears later, early flows stay
  * locked on paths[0] forever (a path that appears without a loss moves

@@ -1,0 +1,1 @@
+Use existing init_bbr callback and sampler with private loss snapshots from send_ctl after PMTU exclusion. No public structure changes. Bound 32-bit outputs. Keep ACK path RTT policy and RFC 9002 PTO. Audit spurious and reinjection accounting.

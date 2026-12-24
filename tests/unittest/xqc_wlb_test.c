@@ -609,6 +609,22 @@ wlb_test_lose_and_return_path(wlb_test_fixture_t *f, const uint32_t *flows,
     capacity[returned] = capacity[lost];
 }
 
+/* The flows run for 3 s, and the path at fixture index `lost` goes silent
+ * for 25 steps: it stays ACTIVE, evicted by its PTOs (3 mirrors
+ * WLB_PTO_EVICT_THRESH, which is private to the scheduler), and comes back
+ * with the bandwidth estimate it had before.  The return falls half a
+ * second ahead of a sweep. */
+static void
+wlb_test_silence_path(wlb_test_fixture_t *f, const uint32_t *flows,
+                      int n_flows, int lost, const uint64_t *capacity,
+                      uint64_t *pinned)
+{
+    wlb_test_run_flows(f, flows, n_flows, 30, capacity, pinned);
+    f->send_ctls[lost].ctl_pto_count = 3;
+    wlb_test_run_flows(f, flows, n_flows, 25, capacity, pinned);
+    f->send_ctls[lost].ctl_pto_count = 0;
+}
+
 static int
 wlb_test_count_on_path(const uint64_t *pinned, int n_flows, uint64_t path_id)
 {
@@ -784,6 +800,74 @@ xqc_test_wlb_recovery_lossy_return_gets_no_flow(void)
 
     wlb_test_run_flows(&f, flows, 4, 100, capacity, pinned);
     CU_ASSERT_EQUAL(wlb_test_count_on_path(pinned, 4, 0), 4);
+
+    wlb_test_teardown(&f);
+}
+
+/* Two equal paths, one flow, and its path goes silent.  When the path is
+ * back, the flow is pinned to it by weight before the sweep sees the return:
+ * the path's estimate is from before the outage.  Half a second of traffic
+ * does not measure it, so the first pass leaves the flow there. */
+void
+xqc_test_wlb_recovery_return_keeps_repinned_flow(void)
+{
+    wlb_test_fixture_t f;
+    wlb_test_setup(&f);
+
+    wlb_test_add_link(&f, 0, 25000);
+    wlb_test_add_link(&f, 1, 25000);
+    uint64_t capacity[WLB_TEST_MAX_PATHS] = { 25000, 25000 };
+    const uint32_t flow = 0x4c000001;
+    uint64_t pinned = UINT64_MAX;
+
+    wlb_test_silence_path(&f, &flow, 1, 0, capacity, &pinned);
+    CU_ASSERT_EQUAL(pinned, 1);
+
+    /* back, ahead of the sweep */
+    wlb_test_run_flows(&f, &flow, 1, 1, capacity, &pinned);
+    CU_ASSERT_EQUAL(pinned, 0);
+
+    /* the sweep sees the return, then the first pass */
+    wlb_test_run_flows(&f, &flow, 1, 5, capacity, &pinned);
+    CU_ASSERT_EQUAL(pinned, 0);
+
+    wlb_test_run_flows(&f, &flow, 1, 100, capacity, &pinned);
+    CU_ASSERT_EQUAL(pinned, 0);
+
+    wlb_test_teardown(&f);
+}
+
+/* The same with a path that comes back queued, srtt ten times its floor: it
+ * keeps the flow through the first pass and, measured, gives it back at the
+ * next one. */
+void
+xqc_test_wlb_recovery_queued_return_sheds_flow(void)
+{
+    wlb_test_fixture_t f;
+    wlb_test_setup(&f);
+
+    wlb_test_add_link(&f, 0, 25000);
+    wlb_test_add_link(&f, 1, 25000);
+    uint64_t capacity[WLB_TEST_MAX_PATHS] = { 25000, 25000 };
+    const uint32_t flow = 0x4d000001;
+    uint64_t pinned = UINT64_MAX;
+
+    wlb_test_silence_path(&f, &flow, 1, 0, capacity, &pinned);
+    CU_ASSERT_EQUAL(pinned, 1);
+    f.send_ctls[0].ctl_minrtt = 25000;
+    f.send_ctls[0].ctl_srtt = 250000;
+
+    wlb_test_run_flows(&f, &flow, 1, 1, capacity, &pinned);
+    CU_ASSERT_EQUAL(pinned, 0);
+
+    wlb_test_run_flows(&f, &flow, 1, 5, capacity, &pinned);
+    CU_ASSERT_EQUAL(pinned, 0);
+
+    wlb_test_run_flows(&f, &flow, 1, 10, capacity, &pinned);
+    CU_ASSERT_EQUAL(pinned, 1);
+
+    wlb_test_run_flows(&f, &flow, 1, 100, capacity, &pinned);
+    CU_ASSERT_EQUAL(pinned, 1);
 
     wlb_test_teardown(&f);
 }

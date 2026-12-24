@@ -49,6 +49,10 @@ main(void)
                                xqc_test_wlb_recovery_equal_paths_split_again)
         || NULL == CU_add_test(s, "recovery_lossy_return_gets_no_flow",
                                xqc_test_wlb_recovery_lossy_return_gets_no_flow)
+        || NULL == CU_add_test(s, "recovery_return_keeps_repinned_flow",
+                               xqc_test_wlb_recovery_return_keeps_repinned_flow)
+        || NULL == CU_add_test(s, "recovery_queued_return_sheds_flow",
+                               xqc_test_wlb_recovery_queued_return_sheds_flow)
         || NULL == CU_add_test(s, "single_path_does_not_pin",
                                xqc_test_wlb_single_path_does_not_pin)
         || NULL == CU_add_test(s, "new_path_detected_without_expire_throttle",

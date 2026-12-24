@@ -26,6 +26,15 @@ void  xqc_test_stream_frame_join_skips_overlap_and_empty();
 void  xqc_test_stream_frame_join_realloc_failure();
 void  xqc_test_stream_frame_coalesce_constants();
 void  xqc_test_stream_frame_join_accounting();
+void  xqc_test_conn_buffered_frame_count();
+void  xqc_test_conn_buffered_frame_limit();
+void  xqc_test_conn_buffered_frame_reset_release();
+void  xqc_test_conn_buffered_frame_config();
+void  xqc_test_conn_full_budget_duplicate(void);
+void  xqc_test_conn_full_budget_new_frame(void);
+void  xqc_test_stream_full_budget_duplicate(void);
+void  xqc_test_stream_full_budget_new_frame(void);
+void  xqc_test_stream_frame_final_size(void);
 
 void  xqc_test_stop_sending_drops_queued_stream_packets();
 void  xqc_test_stop_sending_spares_other_streams();

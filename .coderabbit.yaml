@@ -2,7 +2,7 @@
 #
 # CodeRabbit configuration for the mqvpn xquic fork.
 # Rules live in AGENTS.md, harness/spec/architecture.md and
-# harness/spec/validation.md (read as code guidelines); this file carries
+# harness/development/validation.md (read as code guidelines); this file carries
 # only routing and hints that a single diff cannot reveal and CI does not
 # enforce. Settings equal to the CodeRabbit defaults are omitted (except
 # `language`, kept as an explicit decision).
@@ -80,7 +80,7 @@ knowledge_base:
     filePatterns:
       - files: "harness/spec/architecture.md"
         applyTo: "**"
-      - files: "harness/spec/validation.md"
+      - files: "harness/development/validation.md"
         applyTo: "**"
   linked_repositories:
     - repository: "mp0rta/mqvpn"

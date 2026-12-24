@@ -26,5 +26,8 @@ void xqc_test_conn_credit_reset_over_limit_is_flow_control_error(void);
 void xqc_test_conn_credit_repeated_reset_is_not_rechecked(void);
 void xqc_test_conn_window_resize_boundary_is_strictly_more_than_half(void);
 void xqc_test_conn_window_not_resized_by_reads_with_receive_rate(void);
+void xqc_test_conn_window_limited_by_frame_cap(void);
+void xqc_test_flow_ctl_fin_without_credit(void);
+void xqc_test_flow_ctl_fin_blocked(void);
 
 #endif /* _XQC_TEST_FLOW_CTL_H_INCLUDED_ */

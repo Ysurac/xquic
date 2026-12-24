@@ -108,6 +108,19 @@
  *       * XQC_STREAM_FRAME_COALESCE_BYTES >= XQC_MAX_RECV_WINDOW */
 #define XQC_STREAM_FRAME_COALESCE_BYTES              2048
 
+/*
+ * default aggregate cap of buffered STREAM frame nodes per connection
+ * (8x per-stream cap)
+ */
+#define XQC_DEFAULT_CONN_STREAM_FRAME_BUFFERED_COUNT 65536
+
+/*
+ * Bytes of connection receive window per node of max_buffered_stream_frames.
+ * Touching nodes hold more than XQC_STREAM_FRAME_COALESCE_BYTES between them,
+ * so a full window takes about half the cap in nodes, plus one per gap and
+ * per stream with buffered data.
+ */
+#define XQC_CONN_RECV_WINDOW_BYTES_PER_FRAME 512
 
 /* xquic will not send stateless reset to packets which are smaller than
    XQC_STATELESS_RESET_PKT_MIN_LEN */

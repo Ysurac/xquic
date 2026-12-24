@@ -257,6 +257,7 @@ xqc_send_queue_insert_free(xqc_packet_out_t *po, xqc_list_head_t *head, xqc_send
     }
     xqc_send_queue_dgram_unsent_done(send_queue, po);
     xqc_list_add_tail(&po->po_list, head);
+    po->po_flag |= XQC_POF_FREED;
     send_queue->sndq_packets_free++;
     send_queue->sndq_packets_used--;
 }

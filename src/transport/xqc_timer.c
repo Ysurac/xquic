@@ -1,4 +1,7 @@
 #include "src/transport/xqc_timer.h"
+#ifdef XQC_ENABLE_BBR3
+#include "src/congestion_control/xqc_bbr3.h"
+#endif
 #include "src/transport/xqc_engine.h"
 #include "src/transport/xqc_conn.h"
 #include "src/transport/xqc_send_ctl.h"
@@ -86,6 +89,11 @@ xqc_timer_loss_detection_timeout(xqc_timer_type_t type, xqc_usec_t now, void *us
                 conn, path->path_id, send_ctl->ctl_bytes_in_flight);
         xqc_usec_t t = xqc_send_ctl_get_pto_time_and_space(send_ctl, now, &pns);
         if (pns == XQC_PNS_APP_DATA) {
+#ifdef XQC_ENABLE_BBR3
+            if (xqc_bbr3_active(send_ctl)) {
+                xqc_bbr3_pto(send_ctl, now);
+            }
+#endif
             xqc_path_requeue_unacked_on_pto(path);
         }
         xqc_path_send_one_or_two_ack_elicit_pkts(path, pns);
@@ -250,6 +258,22 @@ void
 xqc_timer_conn_draining_timeout(xqc_timer_type_t type, xqc_usec_t now, void *user_data)
 {
     xqc_connection_t *conn = (xqc_connection_t *)user_data;
+
+    /*
+     * RFC 9000 Section 10.2: the closing state starts once the
+     * CONNECTION_CLOSE is sent. A connection closed outside of the engine's
+     * run sends it in the next run, which can start after this timer: keep
+     * the connection, so that the CONNECTION_CLOSE goes out and starts the
+     * closing timer again (xqc_send_ctl_on_packet_sent()). Until it is
+     * sent, the idle timeout bounds the connection.
+     */
+    if (conn->conn_state == XQC_CONN_STATE_CLOSING
+        && conn->conn_close_send_time == 0)
+    {
+        xqc_log(conn->log, XQC_LOG_DEBUG,
+                "|CONNECTION_CLOSE not sent yet, closing state not started|");
+        return;
+    }
 
     conn->conn_flag |= XQC_CONN_FLAG_TIME_OUT;
 }

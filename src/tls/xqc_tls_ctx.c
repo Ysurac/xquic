@@ -65,14 +65,12 @@ xqc_create_client_ssl_ctx(xqc_tls_ctx_t *ctx)
     /* set the lifetime of session */
     xqc_ssl_ctx_set_timeout(ssl_ctx, ctx->cfg.session_timeout);
 
-    /* Default filesystem trust paths for the library-side verification
-     * path (NEED_VERIFY without APP_VERIFY). Return value intentionally
-     * ignored: this only fails on OOM (X509_STORE_add_lookup) — a
-     * missing/unreadable bundle
-     * file is swallowed internally and still reports success. A missing
-     * bundle is silent; verification then fails per certificate, exactly
-     * as it did without a store. */
-    SSL_CTX_set_default_verify_paths(ssl_ctx);
+    /* Use the backend's default trust anchors (RFC 9001, Section 4.4). */
+    if (SSL_CTX_set_default_verify_paths(ssl_ctx) != XQC_SSL_SUCCESS) {
+        xqc_log(ctx->log, XQC_LOG_ERROR, "|load default CA paths failed|%s",
+                ERR_error_string(ERR_get_error(), NULL));
+        goto fail;
+    }
 
     /* per-connection decision: X509_verify_cert, or the application when the
      * connection set XQC_TLS_CERT_FLAG_APP_VERIFY */
@@ -165,6 +163,11 @@ xqc_create_server_ssl_ctx(xqc_tls_ctx_t *ctx)
 
     SSL_CTX_set_default_verify_paths(ssl_ctx);
     SSL_CTX_set_alpn_select_cb(ssl_ctx, xqc_ssl_alpn_select_cb, ctx);
+
+#ifndef OPENSSL_IS_BORINGSSL
+    /* BoringSSL rejects the field in the TLS stack, see xqc_ssl_msg_cb(). */
+    SSL_CTX_set_client_hello_cb(ssl_ctx, xqc_ssl_client_hello_cb, ctx);
+#endif
 
     xqc_ssl_ctx_enable_max_early_data(ssl_ctx);
     xqc_ssl_ctx_set_timeout(ssl_ctx, ctx->cfg.session_timeout);
@@ -363,9 +366,12 @@ xqc_tls_ctx_create(xqc_tls_type_t type, const xqc_engine_ssl_config_t *cfg,
         SSL_CTX_set_keylog_callback(ctx->ssl_ctx, xqc_ssl_keylog_cb);
     }
 
-    if (cbs->msg_cb
-        || (type == XQC_TLS_TYPE_CLIENT && cbs->transport_error_cb))
-    {
+    /*
+     * The message callback also carries the transport error checks that
+     * depend on it: the NewSessionTicket check on the client and, on
+     * BoringSSL, the legacy_session_id check on the server.
+     */
+    if (cbs->msg_cb || cbs->transport_error_cb) {
         SSL_CTX_set_msg_callback(ctx->ssl_ctx, xqc_ssl_msg_cb);
     }
 
@@ -467,7 +473,8 @@ xqc_tls_ctx_register_alpn(xqc_tls_ctx_t *ctx, const char *alpn, size_t alpn_len)
         return -XQC_EPARAM;
     }
 
-    if (alpn_len + 1 > ctx->alpn_list_sz - ctx->alpn_list_len) {
+    /* Reserve the NUL terminator as well as the length-prefixed name. */
+    if (alpn_len + 1 >= ctx->alpn_list_sz - ctx->alpn_list_len) {
         /* realloc buffer */
         size_t new_alpn_list_sz = 2 * (ctx->alpn_list_sz + alpn_len) + 1;
         char *alpn_list_new = xqc_malloc(new_alpn_list_sz);
@@ -477,8 +484,10 @@ xqc_tls_ctx_register_alpn(xqc_tls_ctx_t *ctx, const char *alpn, size_t alpn_len)
         }
         ctx->alpn_list_sz = new_alpn_list_sz;
 
-        /* copy alpn_list */
-        xqc_memcpy(alpn_list_new, ctx->alpn_list, ctx->alpn_list_len);
+        /* copy alpn_list, which is NULL before the first registration */
+        if (ctx->alpn_list_len > 0) {
+            xqc_memcpy(alpn_list_new, ctx->alpn_list, ctx->alpn_list_len);
+        }
         alpn_list_new[ctx->alpn_list_len] = '\0';
 
         /* replace */

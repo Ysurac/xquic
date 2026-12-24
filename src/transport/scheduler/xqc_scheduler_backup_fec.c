@@ -9,7 +9,7 @@
 
 
 static size_t
-xqc_backup_fec_scheduler_size()
+xqc_backup_fec_scheduler_size(void)
 {
     return 0;
 }
@@ -118,8 +118,10 @@ xqc_backup_fec_scheduler_get_path(void *scheduler, xqc_connection_t *conn,
         has_path[path_class] = XQC_FALSE;
     }
 
-    /* every path is classified against the lowest srtt of the connection's
-     * active paths: compute it once for the packet, not once per path */
+    /*
+     * every path is classified against the lowest srtt of the connection's
+     * active paths: compute it once for the packet, not once per path
+     */
     min_srtt = xqc_conn_get_min_srtt(conn, 0);
 
     xqc_list_for_each_safe(pos, next, &conn->conn_paths_list) {
