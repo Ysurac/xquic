@@ -176,15 +176,10 @@ typedef enum {
     XQC_CONN_FLAG_SHIFT_NUM,
 } xqc_conn_flag_shift_t;
 
-/* xqc_conn_flag_t holds bit values up to bit 43 (DESTROYING). MSVC's C
- * compiler always uses int as the underlying type for plain enum, silently
- * truncating any value >= bit 31 — so bits 32..43 (CONN_CLOSING_NOTIFIED,
- * DGRAM_WAIT_FOR_1RTT, LOCAL_TP_UPDATED, PMTUD_PROBING, NO_DGRAM_NOTIFIED,
- * DGRAM_MSS_NOTIFY, MP_WAIT_MP_READY, MP_READY_NOTIFY, HANDSHAKE_DONE_SENT,
- * SERVER_ACCEPT, RETRY_SENT, DESTROYING) silently fail to set on Windows builds, which
- * notably breaks multipath's ready_to_create_path callback chain (and PMTUD,
- * HANDSHAKE_DONE_SENT, etc.). Use a uint64_t typedef + #define so the
- * underlying storage is guaranteed 64-bit on every compiler. */
+/*
+ * MSVC uses int for a plain enum. Store the masks in uint64_t so the high
+ * bits, including the multipath notifications, survive on Windows.
+ */
 typedef uint64_t xqc_conn_flag_t;
 
 #define XQC_CONN_FLAG_WAIT_WAKEUP           ((xqc_conn_flag_t)1ULL << XQC_CONN_FLAG_WAIT_WAKEUP_SHIFT)
@@ -243,8 +238,8 @@ _Static_assert(XQC_CONN_FLAG_MP_READY_NOTIFY == ((xqc_conn_flag_t)1ULL << 39),
 _Static_assert(XQC_CONN_FLAG_RETRY_SENT == ((xqc_conn_flag_t)1ULL << 42),
                "XQC_CONN_FLAG_RETRY_SENT must be bit 42");
 _Static_assert(XQC_CONN_FLAG_DESTROYING == ((xqc_conn_flag_t)1ULL << 43),
-               "XQC_CONN_FLAG_DESTROYING must be bit 43 (highest currently-defined flag)");
-
+               "XQC_CONN_FLAG_DESTROYING must be bit 43");
+_Static_assert(XQC_CONN_FLAG_SHIFT_NUM <= 64, "connection flags must fit");
 
 typedef struct {
     xqc_preferred_addr_t preferred_address;
@@ -282,13 +277,24 @@ typedef struct {
     xqc_dgram_red_setting_e close_dgram_redundancy;
     uint64_t init_max_path_id;
 
-    uint64_t extended_ack_features;
-    /* Currently, max_receive_timestamps_per_ack must be less than or equal to 63. */
-    uint64_t max_receive_timestamps_per_ack;
-    uint64_t receive_timestamps_exponent;
-    uint64_t enable_pmtud;
+    uint64_t                extended_ack_features;
+    /* Local receive limit is clamped to 63. Peer limits are QUIC varints. */
+    uint64_t                max_receive_timestamps_per_ack;
+    uint64_t                receive_timestamps_exponent;
+    uint64_t                enable_pmtud;
 } xqc_trans_settings_t;
 
+typedef enum {
+    XQC_STREAMS_BLOCKED_NONE = 0,
+    XQC_STREAMS_BLOCKED_PENDING = 1,
+    XQC_STREAMS_BLOCKED_SENT = 2,
+} xqc_streams_blocked_state_t;
+
+#define XQC_STREAM_CREDIT_NOTIFY_BIDI (1u << 0)
+#define XQC_STREAM_CREDIT_NOTIFY_UNI (1u << 1)
+
+typedef void (*xqc_conn_stream_credit_notify_pt)(
+    xqc_connection_t *conn, xqc_stream_direction_t direction, void *user_data);
 
 typedef struct {
     /* flow control limit */
@@ -303,9 +309,12 @@ typedef struct {
     uint64_t fc_max_streams_uni_can_send;
     uint64_t fc_max_streams_uni_can_recv;
 
-    uint64_t fc_recv_windows_size;
-    xqc_usec_t fc_last_window_update_time;
-    uint64_t fc_last_window_update_read;
+    uint64_t                fc_recv_windows_size;
+    xqc_usec_t              fc_last_window_update_time;
+    uint64_t                fc_last_window_update_read;
+    uint8_t                 fc_remote_tp_applied;
+    uint8_t                 fc_bidi_streams_blocked;
+    uint8_t                 fc_uni_streams_blocked;
 } xqc_conn_flow_ctl_t;
 
 
@@ -377,8 +386,8 @@ struct xqc_connection_s {
     unsigned char local_addr[sizeof(struct sockaddr_in6)];
     socklen_t local_addrlen;
 
-    char addr_str[2 * (XQC_MAX_CID_LEN + INET6_ADDRSTRLEN) + 10];
-    size_t addr_str_len;
+    char                            addr_str[XQC_ADDR_STR_SIZE];
+    size_t                          addr_str_len;
 
     unsigned char conn_token[XQC_MAX_TOKEN_LEN];
     unsigned char *enc_pkt;
@@ -451,7 +460,17 @@ struct xqc_connection_s {
 
     xqc_conn_flow_ctl_t conn_flow_ctl;
 
-    uint32_t wakeup_pq_index;
+    /*
+     * aggregate count of buffered STREAM frame nodes not yet consumed by the
+     * application across all application streams; bounded by
+     * conn_settings.max_buffered_stream_frames. Invariant: the CRYPTO
+     * pseudo-stream shares stream_data_in.buffered_frame_count but is never
+     * mirrored here (xqc_insert_crypto_frame() does not increment this), so
+     * the release helpers must never be called for a crypto stream.
+     */
+    uint64_t buffered_stream_frame_count;
+
+    uint32_t                        wakeup_pq_index;
 
     uint64_t conn_err;
     xqc_conn_err_type_t conn_err_type;
@@ -620,6 +639,10 @@ struct xqc_connection_s {
     xqc_usec_t conn_avg_recv_delay;
     xqc_usec_t conn_latest_close_delay;
     uint32_t conn_calculated_frames;
+
+    xqc_conn_stream_credit_notify_pt stream_credit_notify;
+    void                            *stream_credit_user_data;
+    uint8_t                          stream_credit_notify_mask;
 };
 
 extern const xqc_h3_conn_settings_t default_local_h3_conn_settings;
@@ -627,6 +650,13 @@ extern const xqc_h3_conn_settings_t default_local_h3_conn_settings;
 const char *xqc_conn_flag_2_str(xqc_connection_t *conn, xqc_conn_flag_t conn_flag);
 const char *xqc_conn_state_2_str(xqc_conn_state_t state);
 void xqc_conn_init_flow_ctl(xqc_connection_t *conn);
+void xqc_conn_mark_streams_blocked(xqc_connection_t *conn, int bidirectional);
+void xqc_conn_set_stream_credit_notify(xqc_connection_t                *conn,
+                                       xqc_conn_stream_credit_notify_pt cb,
+                                       void *user_data);
+void xqc_conn_request_stream_credit_notify(xqc_connection_t      *conn,
+                                           xqc_stream_direction_t direction);
+void xqc_conn_process_stream_credit(xqc_connection_t *conn);
 
 xqc_connection_t *xqc_conn_create(xqc_engine_t *engine, xqc_cid_t *dcid, xqc_cid_t *scid,
                                   const xqc_conn_settings_t *settings, void *user_data,
@@ -741,6 +771,9 @@ xqc_int_t xqc_conn_process_packet(xqc_connection_t *c, const unsigned char *pack
 void xqc_conn_process_packet_recved_path(xqc_connection_t *conn, xqc_cid_t *scid,
                                          size_t packet_in_size, xqc_usec_t recv_time);
 
+/* record a received packet in the ACK ranges of its packet number space */
+void xqc_conn_record_single(xqc_connection_t *c, xqc_packet_in_t *packet_in);
+
 xqc_int_t xqc_conn_check_handshake_complete(xqc_connection_t *conn);
 
 
@@ -795,12 +828,12 @@ xqc_int_t xqc_conn_confirm_key_update(xqc_connection_t *conn,
 void xqc_conn_confirm_peer_key_update(xqc_connection_t *conn);
 
 /* from send_ctl */
-void xqc_conn_decrease_unacked_stream_ref(xqc_connection_t *conn,
-                                          xqc_packet_out_t *packet_out);
-void xqc_conn_increase_unacked_stream_ref(xqc_connection_t *conn,
-                                          xqc_packet_out_t *packet_out);
-void xqc_conn_update_stream_stats_on_sent(xqc_connection_t *conn, xqc_send_ctl_t *ctl,
-                                          xqc_packet_out_t *packet_out, xqc_usec_t now);
+void xqc_conn_decrease_unacked_stream_ref(xqc_connection_t *conn, xqc_packet_out_t *packet_out);
+void xqc_conn_increase_unacked_stream_ref(xqc_connection_t *conn, xqc_packet_out_t *packet_out);
+void xqc_conn_update_stream_stats_on_sent(xqc_connection_t *conn, xqc_send_ctl_t *ctl, 
+    xqc_packet_out_t *packet_out, xqc_usec_t now);
+/* an acknowledgment of new packets restarts the default linger close timeout */
+void xqc_conn_extend_linger_close(xqc_connection_t *conn, xqc_usec_t now);
 
 /* 选择所有path的PTO中最大的那个，作为conn的PTO，用于连接级别的定时器触发:
  * - XQC_TIMER_LINGER_CLOSE
@@ -860,6 +893,15 @@ static inline xqc_uint_t
 xqc_conn_get_mss(xqc_connection_t *conn)
 {
     return xqc_min(conn->pkt_out_size + XQC_ACK_SPACE, XQC_MSS);
+}
+
+/* the most receive window the connection grants, saturating */
+static inline uint64_t
+xqc_conn_recv_window_limit(xqc_connection_t *conn)
+{
+    return xqc_min(conn->conn_settings.max_buffered_stream_frames,
+                   UINT64_MAX / XQC_CONN_RECV_WINDOW_BYTES_PER_FRAME)
+           * XQC_CONN_RECV_WINDOW_BYTES_PER_FRAME;
 }
 
 xqc_int_t xqc_conn_handle_stateless_reset(xqc_connection_t *conn,

@@ -7,6 +7,7 @@
 #include <CUnit/CUnit.h>
 #include <string.h>
 #include "src/transport/xqc_conn.h"
+#include "src/transport/xqc_datagram.h"
 #include "src/transport/xqc_engine.h"
 #include "src/transport/xqc_frame.h"
 #include "src/transport/xqc_frame_parser.h"
@@ -487,6 +488,8 @@ typedef struct {
 static xqc_test_dp_queue_t  g_dp_to_server, g_dp_to_client;
 static xqc_connection_t    *g_dp_client_conn;
 static int                  g_dp_notified, g_dp_rounds;
+/* the client sends through write_mmsg when set; counts of each write */
+static int                  g_dp_mmsg, g_dp_write_calls, g_dp_mmsg_calls;
 
 static ssize_t
 xqc_test_dp_write(xqc_test_dp_queue_t *q, const unsigned char *buf, size_t size)
@@ -502,7 +505,19 @@ static ssize_t
 xqc_test_dp_client_write(const unsigned char *buf, size_t size,
     const struct sockaddr *peer_addr, socklen_t peer_addrlen, void *user_data)
 {
+    g_dp_write_calls++;
     return xqc_test_dp_write(&g_dp_to_server, buf, size);
+}
+
+static ssize_t
+xqc_test_dp_client_write_mmsg(const struct iovec *msg_iov, unsigned int vlen,
+    const struct sockaddr *peer_addr, socklen_t peer_addrlen, void *user_data)
+{
+    g_dp_mmsg_calls++;
+    for (unsigned int i = 0; i < vlen; i++) {
+        xqc_test_dp_write(&g_dp_to_server, msg_iov[i].iov_base, msg_iov[i].iov_len);
+    }
+    return vlen;
 }
 
 static ssize_t
@@ -576,6 +591,13 @@ xqc_test_dp_engine(xqc_engine_type_t type)
         .save_tp_cb = xqc_test_dp_save_string,
     };
     xqc_app_proto_callbacks_t   ap;
+    xqc_config_t                config;
+
+    xqc_engine_get_default_config(&config, type);
+    if (type == XQC_ENGINE_CLIENT && g_dp_mmsg) {
+        config.sendmmsg_on = 1;
+        tcbs.write_mmsg = xqc_test_dp_client_write_mmsg;
+    }
 
     memset(&ssl, 0, sizeof(ssl));
     ssl.private_key_file = "./server.key";
@@ -583,7 +605,7 @@ xqc_test_dp_engine(xqc_engine_type_t type)
     ssl.ciphers = XQC_TLS_CIPHERS;
     ssl.groups = XQC_TLS_GROUPS;
 
-    xqc_engine_t *engine = xqc_engine_create(type, NULL, &ssl, &cb, &tcbs, NULL);
+    xqc_engine_t *engine = xqc_engine_create(type, &config, &ssl, &cb, &tcbs, NULL);
     CU_ASSERT_FATAL(engine != NULL);
 
     memset(&ap, 0, sizeof(ap));
@@ -705,4 +727,130 @@ xqc_test_datagram_backlog_cap_renotify_after_send()
     g_dp_client_conn = NULL;
     xqc_engine_destroy(client);
     xqc_engine_destroy(server);
+}
+
+/*
+ * With sendmmsg on, the sends after each refill go through write_mmsg like
+ * the engine's own send, not one write_socket call per packet; with
+ * disable_send_mmsg set on the connection, all of them use write_socket.
+ */
+static void
+xqc_test_dp_renotify_writes(int disable_send_mmsg)
+{
+    xqc_engine_t *client, *server;
+    xqc_connection_t *conn;
+    xqc_send_queue_t *sq;
+    unsigned char data[100] = {0};
+    uint64_t id;
+
+    g_dp_mmsg = 1;
+    conn = xqc_test_dp_connect(&client, &server, 4);
+    sq = conn->conn_send_queue;
+    conn->conn_settings.disable_send_mmsg = disable_send_mmsg;
+
+    g_dp_notified = 0;
+    g_dp_rounds = 3;
+    client->eng_flag |= XQC_ENG_FLAG_RUNNING;
+    while (xqc_datagram_send(conn, data, sizeof(data), &id, XQC_DATA_QOS_HIGH) == XQC_OK) {
+    }
+    client->eng_flag &= ~XQC_ENG_FLAG_RUNNING;
+    CU_ASSERT(sq->sndq_dgram_backlog_full);
+
+    g_dp_to_server.n = 0;
+    g_dp_write_calls = 0;
+    g_dp_mmsg_calls = 0;
+    xqc_engine_conn_logic(client, conn);
+    CU_ASSERT_FATAL(conn->conn_state != XQC_CONN_STATE_CLOSED);
+    CU_ASSERT_EQUAL(g_dp_notified, g_dp_rounds + 1);
+    CU_ASSERT_EQUAL(xqc_send_queue_get_dgram_unsent_num(sq), 0);
+    CU_ASSERT(g_dp_to_server.n >= 4 * (g_dp_rounds + 1));
+    if (disable_send_mmsg) {
+        CU_ASSERT_EQUAL(g_dp_mmsg_calls, 0);
+        CU_ASSERT_EQUAL(g_dp_write_calls, g_dp_to_server.n);
+
+    } else {
+        CU_ASSERT_EQUAL(g_dp_write_calls, 0);
+        CU_ASSERT(g_dp_mmsg_calls >= g_dp_rounds + 1);
+    }
+
+    g_dp_mmsg = 0;
+    g_dp_client_conn = NULL;
+    xqc_engine_destroy(client);
+    xqc_engine_destroy(server);
+}
+
+void
+xqc_test_datagram_backlog_cap_renotify_batched()
+{
+    xqc_test_dp_renotify_writes(0);
+}
+
+void
+xqc_test_datagram_backlog_cap_renotify_mmsg_disabled()
+{
+    xqc_test_dp_renotify_writes(1);
+}
+
+static int      xqc_test_mss_notify_cnt;
+static size_t   xqc_test_mss_notified;
+
+static void
+xqc_test_dgram_mss_updated(xqc_connection_t *conn, size_t mss,
+    void *user_data)
+{
+    xqc_test_mss_notify_cnt++;
+    xqc_test_mss_notified = mss;
+}
+
+static void
+xqc_test_record_mss_times(xqc_connection_t *conn, int times)
+{
+    for (int i = 0; i < times; i++) {
+        xqc_datagram_record_mss(conn);
+    }
+}
+
+/*
+ * When the peer advertises a max_datagram_frame_size of zero, repeated
+ * MSS calculations notify the application only once. If the MSS becomes
+ * positive and later returns to zero, the application is notified again.
+ */
+void
+xqc_test_dgram_mss_zero_notified_once()
+{
+    int dgram_data = 0;
+
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(conn);
+
+    conn->app_proto_cbs.dgram_cbs.datagram_mss_updated_notify =
+        xqc_test_dgram_mss_updated;
+    conn->dgram_data = &dgram_data;
+    conn->conn_flag |= XQC_CONN_FLAG_UPPER_CONN_EXIST
+                       | XQC_CONN_FLAG_CAN_SEND_1RTT;
+    conn->remote_settings.max_udp_payload_size = XQC_CONN_MAX_UDP_PAYLOAD_SIZE;
+    xqc_test_mss_notify_cnt = 0;
+    xqc_test_mss_notified = 0;
+
+    /* the peer takes no DATAGRAM frames */
+    conn->remote_settings.max_datagram_frame_size = 0;
+    xqc_test_record_mss_times(conn, 3);
+    CU_ASSERT_EQUAL(xqc_test_mss_notify_cnt, 1);
+    CU_ASSERT_EQUAL(xqc_test_mss_notified, 0);
+    CU_ASSERT_EQUAL(xqc_datagram_get_mss(conn), 0);
+
+    /* an MSS above zero is reported */
+    conn->remote_settings.max_datagram_frame_size = 1000;
+    xqc_test_record_mss_times(conn, 3);
+    CU_ASSERT_EQUAL(xqc_test_mss_notify_cnt, 2);
+    CU_ASSERT(xqc_test_mss_notified > 0);
+    CU_ASSERT_EQUAL(xqc_test_mss_notified, xqc_datagram_get_mss(conn));
+
+    /* and a later MSS of zero once more */
+    conn->remote_settings.max_datagram_frame_size = 0;
+    xqc_test_record_mss_times(conn, 3);
+    CU_ASSERT_EQUAL(xqc_test_mss_notify_cnt, 3);
+    CU_ASSERT_EQUAL(xqc_test_mss_notified, 0);
+
+    xqc_engine_destroy(conn->engine);
 }

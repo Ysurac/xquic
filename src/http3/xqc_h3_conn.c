@@ -514,7 +514,7 @@ xqc_h3_conn_create(xqc_connection_t *conn, void *user_data)
                 "qpack_enc_max_table_capacity:%ui|"
                 "qpack_dec_max_table_capacity:%ui|"
                 "qpack_blocked_streams:%ui|"
-                "qpack_compat_duplicate:%ui|",
+                "qpack_compat_duplicate:%d|",
                 h3c->local_h3_conn_settings.max_field_section_size,
                 h3c->local_h3_conn_settings.max_pushes,
                 h3c->local_h3_conn_settings.qpack_enc_max_table_capacity,
@@ -620,6 +620,12 @@ xqc_h3_conn_body_buf_revisit(xqc_h3_conn_t *h3c)
 void
 xqc_h3_conn_destroy(xqc_h3_conn_t *h3_conn)
 {
+    /*
+     * Like the transport streams, before h3_conn_close_notify: the application
+     * frees there what its request callbacks use.
+     */
+    xqc_h3_conn_destroy_blocked_stream_list(h3_conn);
+
     if (h3_conn->h3_conn_callbacks.h3_conn_close_notify &&
         (h3_conn->flags & XQC_H3_CONN_FLAG_UPPER_CONN_EXIST)) {
         h3_conn->h3_conn_callbacks.h3_conn_close_notify(
@@ -627,7 +633,6 @@ xqc_h3_conn_destroy(xqc_h3_conn_t *h3_conn)
         h3_conn->flags &= ~XQC_H3_CONN_FLAG_UPPER_CONN_EXIST;
     }
 
-    xqc_h3_conn_destroy_blocked_stream_list(h3_conn);
     xqc_qpack_destroy(h3_conn->qpack);
 
     if (h3_conn->body_buf_revisit_timer >= 0) {
@@ -932,28 +937,28 @@ xqc_h3_conn_create_uni_stream(xqc_h3_conn_t *h3c, xqc_h3_stream_type_t h3s_type)
     xqc_stream_t *stream = xqc_create_stream_with_conn(h3c->conn, XQC_UNDEFINE_STREAM_ID,
                                                        stream_type, NULL, NULL);
     if (!stream) {
-        xqc_log(h3c->log, XQC_LOG_ERROR, "|xqc_create_stream_with_conn error|type:%d|",
-                h3s_type);
+        xqc_log(h3c->log, XQC_LOG_ERROR, "|xqc_create_stream_with_conn error|type:%i|",
+                (int64_t) h3s_type);
         goto error;
     }
 
     /* create h3 stream */
     h3s = xqc_h3_stream_create(h3c, stream, h3s_type, NULL);
     if (NULL == h3s) {
-        xqc_log(h3c->log, XQC_LOG_ERROR, "|xqc_h3_stream_create error|type:%d|",
-                h3s_type);
+        xqc_log(h3c->log, XQC_LOG_ERROR, "|xqc_h3_stream_create error|type:%i|",
+                (int64_t) h3s_type);
         goto error;
     }
 
     /* send h3 stream type */
     if (xqc_h3_stream_send_uni_stream_hdr(h3s) != XQC_OK) {
-        xqc_log(h3c->log, XQC_LOG_ERROR, "|write h3 uni-stream type error|type:%d|",
-                h3s_type);
+        xqc_log(h3c->log, XQC_LOG_ERROR, 
+                "|write h3 uni-stream type error|type:%i|", (int64_t) h3s_type);
         goto error;
     }
 
-    xqc_log(h3c->log, XQC_LOG_DEBUG, "|success|stream_id:%ui|stream_type:%d|",
-            stream->stream_id, h3s_type);
+    xqc_log(h3c->log, XQC_LOG_DEBUG, "|success|stream_id:%ui|stream_type:%i|",
+            stream->stream_id, (int64_t) h3s_type);
 
     return h3s;
 

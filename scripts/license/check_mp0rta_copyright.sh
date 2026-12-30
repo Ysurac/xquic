@@ -3,8 +3,9 @@
 # check_mp0rta_copyright.sh
 #
 # Verify: every fork-introduced source file (added relative to upstream/main,
-# excluding third_party/) carries an mp0rta @copyright line within the first
-# 20 lines.
+# excluding third_party/) carries a copyright line of its own author (mp0rta
+# or a contributor) within the first 20 lines. An Alibaba line alone does not
+# count: it is what a file copied from upstream starts with.
 #
 # Usage: ./scripts/license/check_mp0rta_copyright.sh
 # Requires: 'upstream' git remote pointing at alibaba/xquic, fetched.
@@ -25,14 +26,14 @@ while IFS= read -r f; do
         *.c|*.h|*.cpp|*.hpp) ;;
         *) continue ;;
     esac
-    if ! head -20 "$f" | grep -qE 'Copyright.*mp0rta'; then
-        echo "FAIL: $f: Missing mp0rta @copyright in fork-added file" >&2
+    if ! head -20 "$f" | grep -E 'Copyright' | grep -qv 'Alibaba'; then
+        echo "FAIL: $f: Missing its author's @copyright in fork-added file" >&2
         violations=$((violations + 1))
     fi
 done < <(git diff --name-only --diff-filter=A upstream/main..HEAD)
 
 if [ "$violations" -gt 0 ]; then
-    echo "FAIL: $violations fork-added file(s) lack mp0rta @copyright" >&2
+    echo "FAIL: $violations fork-added file(s) lack their author's @copyright" >&2
     exit 1
 fi
-echo "OK: All fork-added source files carry mp0rta @copyright"
+echo "OK: All fork-added source files carry their author's @copyright"

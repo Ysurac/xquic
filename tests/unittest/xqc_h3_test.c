@@ -13,6 +13,7 @@
 #include "src/http3/xqc_h3_header.h"
 #include "src/http3/qpack/xqc_qpack.h"
 #include "src/common/xqc_time.h"
+#include "src/common/xqc_log_event_callback.h"
 #include "src/transport/xqc_stream.h"
 #include "src/transport/xqc_frame.h"
 #include "src/transport/xqc_conn.h"
@@ -21,8 +22,9 @@
 #include "src/http3/qpack/stable/xqc_stable.h"
 
 #include "xqc_common_test.h"
+#include "xqc_test_prng.h"
 #include "xqc_h3_test.h"
-
+#include "xqc_alloc_wrap.h"
 
 ssize_t xqc_h3_stream_write_data_to_buffer(xqc_h3_stream_t *h3s, unsigned char *data, uint64_t data_size, uint8_t fin);
 xqc_int_t xqc_decoder_copy_header(xqc_http_header_t *hdr, xqc_var_buf_t *name, xqc_var_buf_t *value);
@@ -80,13 +82,13 @@ xqc_test_h3_optional_frame_errors(void)
 #endif
 }
 
-
 ssize_t
-xqc_test_frame_parse(const char *p, size_t sz, xqc_h3_frame_pctx_t *state)
+xqc_test_frame_parse(xqc_test_prng_t *prng, const char *p, size_t sz,
+                     xqc_h3_frame_pctx_t *state)
 {
     ssize_t offset = 0;
     while (offset < sz) {
-        ssize_t len = rand() % sz + 1;
+        ssize_t len = xqc_test_prng_next(prng) % sz + 1;
         ssize_t ret = xqc_h3_frm_parse(p + offset, len, state, NULL);
         if (ret < 0) {
             return ret;
@@ -126,6 +128,7 @@ xqc_test_frame()
     xqc_h3_frame_pctx_t pctx;
     memset(&pctx, 0, sizeof(xqc_h3_frame_pctx_t));
     ssize_t processed;
+    xqc_test_prng_t prng = {1};
 
     /* write */
     /* write cancel_push frame */
@@ -164,26 +167,30 @@ xqc_test_frame()
 
     /* parse */
     /* parse cancel_push frame */
-    processed = xqc_test_frame_parse(buf->data + buf->consumed_len, buf->data_len - buf->consumed_len, &pctx);
+    processed = xqc_test_frame_parse(&prng, buf->data + buf->consumed_len,
+                                     buf->data_len - buf->consumed_len, &pctx);
     CU_ASSERT(processed > 0);
     CU_ASSERT(pctx.state == XQC_H3_FRM_STATE_END);
     CU_ASSERT(pctx.frame.frame_payload.cancel_push.push_id.vi == push_id);
     buf->consumed_len += processed;
     xqc_h3_frm_reset_pctx(&pctx);
     /* parse headers frame */
-    processed = xqc_test_frame_parse(buf->data + buf->consumed_len, buf->data_len - buf->consumed_len, &pctx);
+    processed = xqc_test_frame_parse(&prng, buf->data + buf->consumed_len,
+                                     buf->data_len - buf->consumed_len, &pctx);
     CU_ASSERT(processed > 0);
     CU_ASSERT(pctx.state == XQC_H3_FRM_STATE_PAYLOAD);
     buf->consumed_len += processed + pctx.frame.len;
     xqc_h3_frm_reset_pctx(&pctx);
     /* parse data frame */
-    processed = xqc_test_frame_parse(buf->data + buf->consumed_len, buf->data_len - buf->consumed_len, &pctx);
+    processed = xqc_test_frame_parse(&prng, buf->data + buf->consumed_len,
+                                     buf->data_len - buf->consumed_len, &pctx);
     CU_ASSERT(processed > 0);
     CU_ASSERT(pctx.state == XQC_H3_FRM_STATE_PAYLOAD);
     buf->consumed_len += processed + pctx.frame.len;
     xqc_h3_frm_reset_pctx(&pctx);
     /* parse push_promise frame */
-    processed = xqc_test_frame_parse(buf->data + buf->consumed_len, buf->data_len - buf->consumed_len, &pctx);
+    processed = xqc_test_frame_parse(&prng, buf->data + buf->consumed_len,
+                                     buf->data_len - buf->consumed_len, &pctx);
     CU_ASSERT(processed > 0);
     CU_ASSERT(pctx.state == XQC_H3_FRM_STATE_END);
     CU_ASSERT(pctx.frame.frame_payload.push_promise.push_id.vi == push_id);
@@ -196,21 +203,24 @@ xqc_test_frame()
     buf->consumed_len += processed;
     xqc_h3_frm_reset_pctx(&pctx);
     /* parse goaway frame */
-    processed = xqc_test_frame_parse(buf->data + buf->consumed_len, buf->data_len - buf->consumed_len, &pctx);
+    processed = xqc_test_frame_parse(&prng, buf->data + buf->consumed_len,
+                                     buf->data_len - buf->consumed_len, &pctx);
     CU_ASSERT(processed > 0);
     CU_ASSERT(pctx.state == XQC_H3_FRM_STATE_END);
     CU_ASSERT(pctx.frame.frame_payload.goaway.stream_id.vi == push_id);
     buf->consumed_len += processed;
     xqc_h3_frm_reset_pctx(&pctx);
     /* parse max_push_id frame */
-    processed = xqc_test_frame_parse(buf->data + buf->consumed_len, buf->data_len - buf->consumed_len, &pctx);
+    processed = xqc_test_frame_parse(&prng, buf->data + buf->consumed_len,
+                                     buf->data_len - buf->consumed_len, &pctx);
     CU_ASSERT(processed > 0);
     CU_ASSERT(pctx.state == XQC_H3_FRM_STATE_END);
     CU_ASSERT(pctx.frame.frame_payload.max_push_id.push_id.vi == push_id);
     buf->consumed_len += processed;
     xqc_h3_frm_reset_pctx(&pctx);
     /* parse settings frame */
-    processed = xqc_test_frame_parse(buf->data + buf->consumed_len, buf->data_len - buf->consumed_len, &pctx);
+    processed = xqc_test_frame_parse(&prng, buf->data + buf->consumed_len,
+                                     buf->data_len - buf->consumed_len, &pctx);
     CU_ASSERT(processed > 0);
     CU_ASSERT(pctx.state == XQC_H3_FRM_STATE_END);
     buf->consumed_len += processed;
@@ -515,6 +525,9 @@ xqc_test_rep()
     for (int i = 0; i < header.value.iov_len; i++) {
         CU_ASSERT(value[i] == ((char *) header.value.iov_base)[i]);
     }
+    /* the header took over the buffers of the decoded strings */
+    xqc_free(header.name.iov_base);
+    xqc_free(header.value.iov_base);
 
     processed = xqc_rep_decode_field_line(ctx, buf->data + buf->consumed_len, buf->data_len - buf->consumed_len);
     CU_ASSERT(processed > 0);
@@ -605,10 +618,7 @@ xqc_test_stream()
     xqc_h3_stream_destroy(h3s);
     xqc_h3_conn_destroy(h3c);
     xqc_destroy_stream(stream);
-
-    if (conn->alpn) {
-        xqc_free(conn->alpn);
-    }
+    xqc_engine_destroy(conn->engine);
 }
 
 
@@ -755,10 +765,7 @@ xqc_test_h3_critical_stream_close()
     }
 
     xqc_h3_conn_destroy(h3c);
-
-    if (conn->alpn) {
-        xqc_free(conn->alpn);
-    }
+    xqc_engine_destroy(conn->engine);
 }
 
 
@@ -806,9 +813,7 @@ xqc_test_h3_second_stream_one(uint64_t stype, uint64_t expected_err_second)
     CU_ASSERT((conn->conn_flag & XQC_CONN_FLAG_ERROR) != 0);
 
     xqc_h3_conn_destroy(h3c);
-    if (conn->alpn) {
-        xqc_free(conn->alpn);
-    }
+    xqc_engine_destroy(conn->engine);
 }
 
 static void
@@ -838,9 +843,7 @@ xqc_test_h3_push_stream_rejected(xqc_conn_type_t conn_type,
     CU_ASSERT((conn->conn_flag & XQC_CONN_FLAG_ERROR) != 0);
 
     xqc_h3_conn_destroy(h3c);
-    if (conn->alpn) {
-        xqc_free(conn->alpn);
-    }
+    xqc_engine_destroy(conn->engine);
 }
 
 void
@@ -887,9 +890,7 @@ xqc_test_h3_reserved_uni_stream_accepted()
     CU_ASSERT((conn->conn_flag & XQC_CONN_FLAG_ERROR) == 0);
 
     xqc_h3_conn_destroy(h3c);
-    if (conn->alpn) {
-        xqc_free(conn->alpn);
-    }
+    xqc_engine_destroy(conn->engine);
 }
 
 
@@ -1091,10 +1092,7 @@ xqc_test_h3_recv_header_field_section_size()
     xqc_destroy_stream(stream);
 
     xqc_h3_conn_destroy(h3c);
-
-    if (conn->alpn) {
-        xqc_free(conn->alpn);
-    }
+    xqc_engine_destroy(conn->engine);
 }
 
 
@@ -1190,9 +1188,7 @@ xqc_h3_msgerr_teardown(xqc_h3_stream_t *h3s, xqc_h3_conn_t *h3c,
     xqc_h3_stream_destroy(h3s);
     xqc_destroy_stream(stream);
     xqc_h3_conn_destroy(h3c);
-    if (conn->alpn) {
-        xqc_free(conn->alpn);
-    }
+    xqc_engine_destroy(conn->engine);
 }
 
 
@@ -1418,9 +1414,85 @@ xqc_test_h3_blocked_stream_reject_after_close()
     stream->stream_flag |= XQC_STREAM_FLAG_DISCARDED;
     xqc_destroy_stream(stream);
     xqc_h3_conn_destroy(h3c);
+    xqc_engine_destroy(conn->engine);
+}
+
+
+/*
+ * A request stream is blocked by QPACK beyond the decoder's
+ * SETTINGS_QPACK_BLOCKED_STREAMS limit, so it is not recorded as blocked.
+ * Its FIN was read with its bytes, and then its transport stream closes.
+ * The h3 stream must be destroyed at once: with no record, a stream left
+ * flagged as blocked is never destroyed, so it leaks with its request and
+ * buffers for the lifetime of the connection and beyond. The request's
+ * close callback counts the destruction.
+ */
+static int xqc_h3_limit_leak_closed;
+
+static int
+xqc_h3_limit_leak_close_notify(xqc_h3_request_t *h3_request, void *user_data)
+{
+    xqc_h3_limit_leak_closed++;
+    return 0;
+}
+
+void
+xqc_test_h3_blocked_stream_limit_leak()
+{
+    /* HEADERS: Required Insert Count 1, Base 1, dynamic index 0 — blocks */
+    static const unsigned char frame[] = { 0x01, 0x03, 0x02, 0x00, 0x80 };
+    unsigned char buf[sizeof(frame)];
+
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_FATAL(conn != NULL);
     if (conn->alpn) {
         xqc_free(conn->alpn);
     }
+    conn->alpn_len = strlen(XQC_ALPN_H3);
+    conn->alpn = xqc_calloc(1, conn->alpn_len + 1);
+    CU_ASSERT_FATAL(conn->alpn != NULL);
+    xqc_memcpy(conn->alpn, XQC_ALPN_H3, conn->alpn_len);
+    conn->conn_flow_ctl.fc_max_streams_bidi_can_send = 16;
+    conn->conn_state = XQC_CONN_STATE_ESTABED;
+
+    xqc_h3_conn_t *h3c = xqc_h3_conn_create(conn, NULL);
+    CU_ASSERT_FATAL(h3c != NULL);
+
+    /* the decoder admits no blocked stream: the stream exceeds the limit */
+    h3c->local_h3_conn_settings.qpack_blocked_streams = 0;
+    /* observe the destruction of the rejected request */
+    xqc_h3_limit_leak_closed = 0;
+    h3c->h3_request_callbacks.h3_request_close_notify =
+        xqc_h3_limit_leak_close_notify;
+
+    xqc_stream_t *stream = xqc_create_stream_with_conn(conn,
+            XQC_UNDEFINE_STREAM_ID, XQC_CLI_BID, NULL, NULL);
+    CU_ASSERT_FATAL(stream != NULL);
+    xqc_h3_stream_t *h3s = xqc_h3_stream_create(h3c, stream,
+            XQC_H3_STREAM_TYPE_REQUEST, NULL);
+    CU_ASSERT_FATAL(h3s != NULL);
+
+    /* the request's FIN was read with its bytes */
+    h3s->flags |= XQC_HTTP3_STREAM_FLAG_READ_EOF;
+
+    memcpy(buf, frame, sizeof(frame));
+    xqc_int_t ret = xqc_h3_stream_process_in(h3s, buf, sizeof(buf), XQC_TRUE);
+    CU_ASSERT(ret < 0);
+
+    /* the stream was not recorded, and must not stay flagged as blocked */
+    CU_ASSERT(h3c->block_stream_count == 0);
+    CU_ASSERT(h3s->blocked_stream == NULL);
+    CU_ASSERT(!(h3s->flags & XQC_HTTP3_STREAM_FLAG_QPACK_DECODE_BLOCKED));
+
+    /* the transport stream closes: the h3 stream is destroyed, not kept */
+    CU_ASSERT(xqc_h3_stream_close_notify(stream, h3s) == XQC_OK);
+    CU_ASSERT(xqc_h3_limit_leak_closed == 1);
+    CU_ASSERT(xqc_list_empty(&h3c->block_stream_head));
+
+    stream->stream_flag |= XQC_STREAM_FLAG_DISCARDED;
+    xqc_destroy_stream(stream);
+    xqc_h3_conn_destroy(h3c);
+    xqc_engine_destroy(conn->engine);
 }
 
 
@@ -1526,13 +1598,11 @@ xqc_test_h3_qpack_duplicate_uses_excessive_load()
     xqc_h3_stream_destroy(qdec_h3s);
     xqc_destroy_stream(qdec_stream);
     xqc_h3_conn_destroy(h3c);
-    if (conn->alpn) {
-        xqc_free(conn->alpn);
-    }
 
     xqc_monotonic_timestamp = saved_timestamp;
     xqc_h3_engine_set_max_dtable_capacity(conn->engine,
                                           XQC_QPACK_MAX_TABLE_CAPACITY);
+    xqc_engine_destroy(conn->engine);
 }
 
 
@@ -1637,9 +1707,7 @@ xqc_h3_ctrl_test_teardown(xqc_h3_stream_t *h3s, xqc_h3_conn_t *h3c,
     xqc_h3_stream_destroy(h3s);
     xqc_destroy_stream(stream);
     xqc_h3_conn_destroy(h3c);
-    if (conn->alpn) {
-        xqc_free(conn->alpn);
-    }
+    xqc_engine_destroy(conn->engine);
 }
 
 /*
@@ -2026,6 +2094,261 @@ xqc_test_h3_settings_validation_log_errors(void)
     xqc_h3_test_validate_local_settings(&settings,
         "|reason:duplicate_identifier|index:1|previous_index:0|"
         "identifier:8|value:2|");
+}
+
+
+/*
+ * The write notification of an h3 stream fails when its transport stream
+ * is gone, and the error line prints the negative int it returns as such.
+ */
+void
+xqc_test_h3_stream_send_buf_error_log(void)
+{
+    int                             ret;
+    xqc_log_t                      *h3s_log;
+    xqc_stream_t                   *stream;
+    xqc_engine_t                   *engine;
+    const xqc_cid_t                *cid;
+    xqc_h3_request_t               *h3r;
+    xqc_h3_stream_t                *h3s;
+    xqc_conn_settings_t             settings;
+    xqc_conn_ssl_config_t           conn_ssl;
+    xqc_h3_test_validation_log_t    capture;
+    xqc_log_callbacks_t             callbacks = {
+        .xqc_log_write_err = xqc_h3_test_validation_log,
+    };
+    xqc_log_t                       log = {
+        .log_level = XQC_LOG_ERROR,
+        .log_callbacks = &callbacks,
+        .user_data = &capture,
+    };
+
+    engine = test_create_engine();
+    CU_ASSERT_FATAL(engine != NULL);
+    memset(&settings, 0, sizeof(settings));
+    settings.proto_version = XQC_VERSION_V1;
+    memset(&conn_ssl, 0, sizeof(conn_ssl));
+    cid = xqc_h3_connect(engine, &settings, NULL, 0, "", 0, &conn_ssl,
+                         NULL, 0, NULL);
+    CU_ASSERT_FATAL(cid != NULL);
+    h3r = xqc_h3_request_create(engine, cid, NULL, NULL);
+    CU_ASSERT_FATAL(h3r != NULL);
+    h3s = h3r->h3_stream;
+
+    memset(&capture, 0, sizeof(capture));
+    h3s_log = h3s->log;
+    h3s->log = &log;
+    stream = h3s->stream;
+    h3s->stream = NULL;
+
+    ret = h3_stream_callbacks.stream_write_notify(stream, h3s);
+
+    h3s->stream = stream;
+    h3s->log = h3s_log;
+    CU_ASSERT(ret == -XQC_ESTATE);
+#ifndef XQC_DISABLE_LOG
+    CU_ASSERT(capture.calls == 2);
+    CU_ASSERT_PTR_NOT_NULL(strstr(capture.message, "|send buf error|-612|"));
+#endif
+
+    xqc_engine_destroy(engine);
+}
+
+
+/*
+ * Fill the stack below the caller with non-zero bytes, so that a formatter
+ * called next finds them, not a zero left there by chance, if it reads its
+ * buffer past what it wrote.
+ */
+static void xqc_h3_test_dirty_stack(void) __attribute__((noinline));
+
+static void
+xqc_h3_test_dirty_stack(void)
+{
+    volatile unsigned char  stack[XQC_MAX_LOG_LEN * 4];
+    size_t                  i;
+
+    for (i = 0; i < sizeof(stack); i++) {
+        stack[i] = 'X';
+    }
+}
+
+
+static void
+xqc_h3_test_frame_created_log(xqc_h3_test_validation_log_t *capture,
+    xqc_http_header_t *headers, size_t count)
+{
+    xqc_http_headers_t   list = {0};
+    xqc_h3_stream_t      h3s = {0};
+    xqc_log_callbacks_t  callbacks = {
+        .xqc_log_write_err = xqc_h3_test_validation_log,
+    };
+    xqc_log_t            log = {
+        .log_level = XQC_LOG_DEBUG,
+        .log_event = 1,
+        .qlog_importance = EVENT_IMPORTANCE_SELECTED,
+        .log_callbacks = &callbacks,
+        .user_data = capture,
+    };
+
+    list.headers = headers;
+    list.count = count;
+    h3s.stream_id = 4;
+    memset(capture, 0, sizeof(*capture));
+
+    xqc_h3_test_dirty_stack();
+    xqc_log_HTTP_FRAME_CREATED_callback(&log, "xqc_test", &h3s,
+                                        XQC_H3_FRM_HEADERS, &list);
+}
+
+
+void
+xqc_test_h3_frame_created_log_headers(void)
+{
+    xqc_http_header_t             headers[2];
+    xqc_h3_test_validation_log_t  capture;
+
+    memset(headers, 0, sizeof(headers));
+    headers[0].name.iov_base = ":method";
+    headers[0].name.iov_len = 7;
+    headers[0].value.iov_base = "GET";
+    headers[0].value.iov_len = 3;
+    headers[1].name.iov_base = "x-empty";
+    headers[1].name.iov_len = 7;
+
+    xqc_h3_test_frame_created_log(&capture, headers, 2);
+
+    CU_ASSERT(capture.calls == 1);
+    CU_ASSERT_STRING_EQUAL(capture.message,
+                           "|xqc_test|stream_id:4|type:1|"
+                           "{name::method} {value:GET}|{name:x-empty}|");
+}
+
+
+void
+xqc_test_h3_frame_created_log_no_headers(void)
+{
+    xqc_h3_test_validation_log_t  capture;
+
+    xqc_h3_test_frame_created_log(&capture, NULL, 0);
+
+    CU_ASSERT(capture.calls == 1);
+    CU_ASSERT_STRING_EQUAL(capture.message, "|xqc_test|stream_id:4|type:1|");
+}
+
+
+void
+xqc_test_h3_frame_created_log_truncated(void)
+{
+    char                          values[8][255];
+    char                          expected[XQC_MAX_LOG_LEN * 2];
+    xqc_http_header_t             headers[8];
+    xqc_h3_test_validation_log_t  capture;
+    size_t                        i, len;
+
+    memset(headers, 0, sizeof(headers));
+    len = 0;
+    memcpy(expected, "|xqc_test|stream_id:4|type:1|", 29);
+    len += 29;
+    for (i = 0; i < 8; i++) {
+        memset(values[i], 'a' + i, sizeof(values[i]));
+        headers[i].name.iov_base = "x";
+        headers[i].name.iov_len = 1;
+        headers[i].value.iov_base = values[i];
+        headers[i].value.iov_len = sizeof(values[i]);
+        memcpy(expected + len, "{name:x} {value:", 16);
+        len += 16;
+        memcpy(expected + len, values[i], sizeof(values[i]));
+        len += sizeof(values[i]);
+        memcpy(expected + len, "}|", 2);
+        len += 2;
+    }
+    expected[len] = '\0';
+
+    /* the headers take more than a log line: it is cut at its limit */
+    expected[XQC_MAX_LOG_LEN - 1] = '\0';
+
+    xqc_h3_test_frame_created_log(&capture, headers, 8);
+
+    CU_ASSERT(capture.calls == 1);
+    CU_ASSERT_STRING_EQUAL(capture.message, expected);
+}
+
+
+/*
+ * Parse the len bytes of value with xqc_parse_http_priority() from a heap
+ * copy that ends with them, with no NUL after them.
+ */
+static xqc_int_t
+xqc_h3_test_parse_priority(const char *value, size_t len,
+    xqc_h3_priority_t *prio)
+{
+    uint8_t *buf = xqc_malloc(len > 0 ? len : 1);
+    xqc_int_t ret;
+
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf);
+    memcpy(buf, value, len);
+    ret = xqc_parse_http_priority(prio, buf, len);
+    xqc_free(buf);
+    return ret;
+}
+
+
+static void
+xqc_h3_test_priority_equal(const xqc_h3_priority_t *a,
+    const xqc_h3_priority_t *b)
+{
+    CU_ASSERT_EQUAL(a->urgency, b->urgency);
+    CU_ASSERT_EQUAL(a->incremental, b->incremental);
+    CU_ASSERT_EQUAL(a->schedule, b->schedule);
+    CU_ASSERT_EQUAL(a->reinject, b->reinject);
+    CU_ASSERT_EQUAL(a->fec, b->fec);
+    CU_ASSERT_EQUAL(a->fastpath, b->fastpath);
+}
+
+
+/* RFC 9218 Section 4: the Priority field value is the len bytes given */
+void
+xqc_test_h3_parse_priority_bounds(void)
+{
+    xqc_h3_priority_t written, prio, defaults;
+    uint8_t buf[64];
+    size_t len;
+
+    xqc_h3_priority_init(&defaults);
+
+    /* a value that xqc_write_http_priority() wrote, with no NUL after it */
+    xqc_h3_priority_init(&written);
+    written.urgency = 5;
+    written.incremental = XQC_TRUE;
+    written.schedule = 1;
+    written.reinject = 2;
+    written.fec = XQC_FEC_NORMAL;
+    written.fastpath = 1;
+    len = xqc_write_http_priority(&written, buf, sizeof(buf));
+    CU_ASSERT_FATAL(len > 0 && len <= sizeof(buf));
+    CU_ASSERT_EQUAL(xqc_h3_test_parse_priority((const char *) buf, len,
+                                               &prio), XQC_OK);
+    xqc_h3_test_priority_equal(&prio, &written);
+
+    /* the bytes after the value are not part of it */
+    CU_ASSERT_EQUAL(xqc_h3_test_parse_priority("u=12", 3, &prio), XQC_OK);
+    CU_ASSERT_EQUAL(prio.urgency, 1);
+
+    CU_ASSERT_EQUAL(xqc_h3_test_parse_priority("u=4, i=?0", 6, &prio),
+                    XQC_OK);
+    CU_ASSERT_EQUAL(prio.urgency, 4);
+    CU_ASSERT_EQUAL(prio.incremental, XQC_TRUE);
+
+    CU_ASSERT_EQUAL(xqc_h3_test_parse_priority("f=1234", 6, &prio), XQC_OK);
+    CU_ASSERT_EQUAL(prio.fec, XQC_FEC_CLOSE);
+
+    /* an empty value keeps the defaults */
+    CU_ASSERT_EQUAL(xqc_h3_test_parse_priority("", 0, &prio), XQC_OK);
+    xqc_h3_test_priority_equal(&prio, &defaults);
+
+    CU_ASSERT_EQUAL(xqc_h3_test_parse_priority("  ", 2, &prio), XQC_OK);
+    xqc_h3_test_priority_equal(&prio, &defaults);
 }
 
 
@@ -3000,9 +3323,7 @@ xqc_test_h3_missing_settings_one(uint64_t frame_type)
     xqc_h3_stream_destroy(h3s);
     xqc_destroy_stream(stream);
     xqc_h3_conn_destroy(h3c);
-    if (conn->alpn) {
-        xqc_free(conn->alpn);
-    }
+    xqc_engine_destroy(conn->engine);
 }
 
 void
@@ -3450,7 +3771,17 @@ xqc_test_h3_blocked_stream_limit_uses_local()
     /* Verify peer setting is UINT64_MAX (would have allowed if bug present) */
     CU_ASSERT(h3c->peer_h3_conn_settings.qpack_blocked_streams == XQC_H3_SETTINGS_UNSET);
 
-    /* cleanup: engine_destroy handles full teardown including h3c, h3s, streams */
+    /* the records point at h3s, and the test owns h3s and h3c */
+    if (bs1 != NULL) {
+        xqc_h3_conn_remove_blocked_stream(h3c, bs1);
+    }
+    if (bs2 != NULL) {
+        xqc_h3_conn_remove_blocked_stream(h3c, bs2);
+    }
+    stream->stream_flag |= XQC_STREAM_FLAG_DISCARDED;
+    xqc_h3_stream_destroy(h3s);
+    xqc_destroy_stream(stream);
+    xqc_h3_conn_destroy(h3c);
     xqc_engine_destroy(conn->engine);
 }
 
@@ -3489,6 +3820,7 @@ xqc_test_h3_settings_frame_size_limit()
                            &pctx, NULL);
     /* normal-sized SETTINGS frame should parse successfully */
     CU_ASSERT(ret >= 0);
+    xqc_h3_frm_reset_pctx(&pctx);
 }
 
 
@@ -4083,3 +4415,289 @@ xqc_test_h3_empty_data_fin()
 
     xqc_h3_msgerr_teardown(h3s, h3c, conn);
 }
+
+#ifdef XQC_TEST_ALLOC_WRAP
+
+static int g_h3r_created, g_h3r_closed;
+
+static ssize_t
+xqc_test_h3r_write(const unsigned char *buf, size_t size,
+                   const struct sockaddr *peer_addr, socklen_t peer_addrlen,
+                   void *user_data)
+{
+    return size;
+}
+
+static void
+xqc_test_h3r_set_timer(xqc_msec_t wake_after, void *user_data)
+{
+}
+
+static int
+xqc_test_h3r_create_notify(xqc_h3_request_t *h3_request, void *user_data)
+{
+    g_h3r_created++;
+    return 0;
+}
+
+static int
+xqc_test_h3r_close_notify(xqc_h3_request_t *h3_request, void *user_data)
+{
+    g_h3r_closed++;
+    return 0;
+}
+
+static int
+xqc_test_h3r_conn_streams(xqc_connection_t *conn)
+{
+    int              n = 0;
+    xqc_list_head_t *pos;
+
+    xqc_list_for_each(pos, &conn->conn_all_streams)
+    {
+        n++;
+    }
+    return n;
+}
+
+/* an engine with an h3 client connection, whose CID is set in *cid */
+static xqc_engine_t *
+xqc_test_h3r_connect(const xqc_cid_t **cid)
+{
+    xqc_engine_t           *engine;
+    xqc_h3_callbacks_t      h3_cbs;
+    xqc_conn_settings_t     settings;
+    xqc_conn_ssl_config_t   conn_ssl;
+    xqc_engine_ssl_config_t ssl;
+
+    xqc_engine_callback_t cb = {
+        .log_callbacks = xqc_null_log_cb,
+        .set_event_timer = xqc_test_h3r_set_timer,
+    };
+    xqc_transport_callbacks_t tcbs = {
+        .write_socket = xqc_test_h3r_write,
+    };
+
+    memset(&ssl, 0, sizeof(ssl));
+    ssl.ciphers = XQC_TLS_CIPHERS;
+    ssl.groups = XQC_TLS_GROUPS;
+    engine = xqc_engine_create(XQC_ENGINE_CLIENT, NULL, &ssl, &cb, &tcbs, NULL);
+    CU_ASSERT_FATAL(engine != NULL);
+
+    memset(&h3_cbs, 0, sizeof(h3_cbs));
+    h3_cbs.h3r_cbs.h3_request_create_notify = xqc_test_h3r_create_notify;
+    h3_cbs.h3r_cbs.h3_request_close_notify = xqc_test_h3r_close_notify;
+    CU_ASSERT_FATAL(xqc_h3_ctx_init(engine, &h3_cbs) == XQC_OK);
+
+    memset(&settings, 0, sizeof(settings));
+    settings.proto_version = XQC_VERSION_V1;
+    memset(&conn_ssl, 0, sizeof(conn_ssl));
+    *cid = xqc_h3_connect(engine, &settings, NULL, 0, "", 0, &conn_ssl, NULL, 0,
+                          NULL);
+    CU_ASSERT_FATAL(*cid != NULL);
+    return engine;
+}
+
+/*
+ * Each allocation that xqc_h3_request_create() makes on an h3 client
+ * connection fails in turn (xqc_alloc_wrap.h). A creation that fails frees
+ * what it allocated, the transport stream it created included, and notifies
+ * the application of nothing: the connection is left with the streams it
+ * had. The sweep ends with a run in which nothing fails and the request is
+ * created on a new stream.
+ */
+void
+xqc_test_h3_request_create_alloc_failures(void)
+{
+    long              n;
+    int               initial, streams;
+    const xqc_cid_t  *cid;
+    xqc_engine_t     *engine;
+    xqc_connection_t *conn;
+    xqc_h3_request_t *h3r;
+
+    engine = xqc_test_h3r_connect(&cid);
+    conn = xqc_engine_conns_hash_find(engine, cid, 's');
+    CU_ASSERT_FATAL(conn != NULL);
+
+    initial = xqc_test_h3r_conn_streams(conn);
+    g_h3r_created = 0;
+    g_h3r_closed = 0;
+    for (n = 1; n < 1000; n++) {
+        streams = xqc_test_h3r_conn_streams(conn);
+        xqc_test_alloc_live = 0;
+        xqc_test_alloc_tracking = 1;
+        xqc_test_alloc_failed = 0;
+        xqc_test_alloc_fail_at = n;
+        xqc_test_alloc_count = 0;
+        h3r = xqc_h3_request_create(engine, cid, NULL, NULL);
+        xqc_test_alloc_count = -1;
+        xqc_test_alloc_tracking = 0;
+
+        if (h3r == NULL) {
+            CU_ASSERT(xqc_test_alloc_failed);
+            CU_ASSERT(xqc_test_h3r_conn_streams(conn) == streams);
+            CU_ASSERT(xqc_test_alloc_live == 0);
+            continue;
+        }
+
+        CU_ASSERT(xqc_test_h3r_conn_streams(conn) == streams + 1);
+        CU_ASSERT(h3r->h3_stream->stream->user_data == h3r->h3_stream);
+        if (!xqc_test_alloc_failed) {
+            /* nothing failed: the request was created */
+            break;
+        }
+    }
+    CU_ASSERT(n > 1);
+    CU_ASSERT(g_h3r_created == xqc_test_h3r_conn_streams(conn) - initial);
+    CU_ASSERT(g_h3r_closed == 0);
+
+    xqc_engine_destroy(engine);
+    CU_ASSERT(g_h3r_closed == g_h3r_created);
+}
+
+/*
+ * A request whose creation fails leaves its stream ID to the next request:
+ * nothing was sent on its stream, so the peer did not see the ID (RFC 9000
+ * Section 3.1), and its stream limit (Section 4.6) is not used up. Each
+ * allocation that xqc_h3_request_create() makes fails in turn on a new
+ * connection that allows one bidirectional stream. After a failure, the
+ * next request is created on stream 0, and the limit refuses one more.
+ */
+void
+xqc_test_h3_request_create_failure_keeps_stream_id(void)
+{
+    long              n;
+    int               created;
+    const xqc_cid_t  *cid;
+    xqc_engine_t     *engine;
+    xqc_connection_t *conn;
+    xqc_h3_request_t *h3r;
+
+    for (n = 1; n < 1000; n++) {
+        engine = xqc_test_h3r_connect(&cid);
+        conn = xqc_engine_conns_hash_find(engine, cid, 's');
+        CU_ASSERT_FATAL(conn != NULL);
+        conn->conn_flow_ctl.fc_max_streams_bidi_can_send = 1;
+
+        xqc_test_alloc_failed = 0;
+        xqc_test_alloc_fail_at = n;
+        xqc_test_alloc_count = 0;
+        h3r = xqc_h3_request_create(engine, cid, NULL, NULL);
+        xqc_test_alloc_count = -1;
+        created = h3r != NULL && !xqc_test_alloc_failed;
+
+        if (h3r == NULL) {
+            h3r = xqc_h3_request_create(engine, cid, NULL, NULL);
+            CU_ASSERT(h3r != NULL && xqc_h3_stream_id(h3r) == 0);
+            CU_ASSERT(xqc_h3_request_create(engine, cid, NULL, NULL) == NULL);
+        }
+
+        xqc_engine_destroy(engine);
+        if (created) {
+            /* nothing failed: the sweep is over */
+            break;
+        }
+    }
+    CU_ASSERT(n > 1 && n < 1000);
+}
+
+#endif
+
+/* an h3 client connection, with the h3 extension if h3_ext is set */
+static xqc_connection_t *
+xqc_test_h3bs_connect(xqc_bool_t h3_ext, const xqc_cid_t **cid)
+{
+    xqc_engine_t         *engine;
+    xqc_connection_t     *conn;
+    xqc_conn_settings_t   settings;
+    xqc_conn_ssl_config_t conn_ssl;
+
+    engine = test_create_engine();
+    CU_ASSERT_FATAL(engine != NULL);
+    /* an h3 connection takes enable_h3_ext from its engine's config */
+    engine->config->enable_h3_ext = h3_ext;
+
+    memset(&settings, 0, sizeof(settings));
+    settings.proto_version = XQC_VERSION_V1;
+    memset(&conn_ssl, 0, sizeof(conn_ssl));
+    *cid = xqc_h3_connect(engine, &settings, NULL, 0, "", 0, &conn_ssl, NULL, 0,
+                          NULL);
+    CU_ASSERT_FATAL(*cid != NULL);
+    conn = xqc_engine_conns_hash_find(engine, *cid, 's');
+    CU_ASSERT_FATAL(conn != NULL);
+    return conn;
+}
+
+/*
+ * A byte stream refused on a connection without the h3 extension leaves
+ * its stream ID to the next stream: nothing was sent on its stream (RFC
+ * 9000 Section 3.1), and the peer's stream limit (Section 4.6) is not used
+ * up. On a connection that allows one bidirectional stream, the request
+ * after the refused byte stream is created on stream 0, and the limit
+ * refuses one more.
+ */
+void
+xqc_test_h3_ext_bytestream_refused_keeps_stream_id(void)
+{
+    const xqc_cid_t  *cid;
+    xqc_connection_t *conn;
+    xqc_h3_request_t *h3r;
+
+    conn = xqc_test_h3bs_connect(XQC_FALSE, &cid);
+    conn->conn_flow_ctl.fc_max_streams_bidi_can_send = 1;
+
+    CU_ASSERT(xqc_h3_ext_bytestream_create(conn->engine, cid, NULL) == NULL);
+    h3r = xqc_h3_request_create(conn->engine, cid, NULL, NULL);
+    CU_ASSERT(h3r != NULL && xqc_h3_stream_id(h3r) == 0);
+    CU_ASSERT(xqc_h3_request_create(conn->engine, cid, NULL, NULL) == NULL);
+
+    xqc_engine_destroy(conn->engine);
+}
+
+#ifdef XQC_TEST_ALLOC_WRAP
+
+/*
+ * A byte stream whose creation fails leaves its stream ID to the next
+ * stream. Each allocation that xqc_h3_ext_bytestream_create() makes fails
+ * in turn, on a new connection with the h3 extension that allows one
+ * bidirectional stream. After a failure, the next byte stream is created on
+ * stream 0, and the limit refuses one more.
+ */
+void
+xqc_test_h3_ext_bytestream_create_failure_keeps_stream_id(void)
+{
+    long                     n;
+    int                      created;
+    const xqc_cid_t         *cid;
+    xqc_connection_t        *conn;
+    xqc_h3_ext_bytestream_t *bs;
+
+    for (n = 1; n < 1000; n++) {
+        conn = xqc_test_h3bs_connect(XQC_TRUE, &cid);
+        conn->conn_flow_ctl.fc_max_streams_bidi_can_send = 1;
+
+        xqc_test_alloc_failed = 0;
+        xqc_test_alloc_fail_at = n;
+        xqc_test_alloc_count = 0;
+        bs = xqc_h3_ext_bytestream_create(conn->engine, cid, NULL);
+        xqc_test_alloc_count = -1;
+        created = bs != NULL && !xqc_test_alloc_failed;
+
+        if (bs == NULL) {
+            bs = xqc_h3_ext_bytestream_create(conn->engine, cid, NULL);
+            CU_ASSERT(bs != NULL && xqc_h3_ext_bytestream_id(bs) == 0);
+            CU_ASSERT(xqc_h3_ext_bytestream_create(conn->engine, cid, NULL)
+                      == NULL);
+        }
+
+        xqc_engine_destroy(conn->engine);
+        if (created) {
+            /* nothing failed: the sweep is over */
+            break;
+        }
+    }
+    CU_ASSERT(n > 1 && n < 1000);
+}
+
+#endif

@@ -8,9 +8,11 @@
 #include <memory.h>
 #include <stdlib.h>
 #include <event2/event.h>
+#include <openssl/ssl.h>
 #include <inttypes.h>
 #include <xquic/xquic_typedef.h>
 #include <xquic/xquic.h>
+#include "bbr3_options.h"
 #include <xquic/xqc_http3.h>
 #include <time.h>
 #include <fcntl.h>
@@ -19,6 +21,7 @@
 
 #include "platform.h"
 #include "test_h3_split_fin.h"
+#include "xqc_test_log.h"
 #include "src/http3/xqc_h3_conn.h"
 #include "src/http3/xqc_h3_request.h"
 #include "src/transport/xqc_conn.h"
@@ -47,11 +50,14 @@
 #define XQC_TEST_CASE_RELIABLE_RESET_DIRECTION_ERROR 744
 #define XQC_TEST_CASE_RELIABLE_RESET_ZERO_FIN 745
 #define XQC_TEST_CASE_RELIABLE_RESET_ZERO_CLOSE 746
+#define XQC_TEST_CASE_PATH_RESPONSE_COALESCED 747
+#define XQC_TEST_CASE_PATH_RESPONSE_BUDGET_DROP 748
 #define XQC_TEST_CASE_KEY_UPDATE_STALE_DEADLINE 905
 #define XQC_TEST_CASE_RESET_0RTT_DOWNGRADE 909
 #define XQC_TEST_CASE_RESET_0RTT_UPGRADE 910
 #define XQC_TEST_CASE_RESET_0RTT_DISABLED 911
 #define XQC_TEST_CASE_RESET_0RTT_ENABLED 912
+#define XQC_TEST_CASE_RESUME_WITHOUT_EARLY_DATA 947
 int
 printf_null(const char *format, ...)
 {
@@ -100,6 +106,7 @@ printf_null(const char *format, ...)
 #define XQC_TEST_CASE_DATAGRAM_1RTT_ALLOWED 1201
 #define XQC_TEST_CASE_CLOSE_RECV_ONLY_STREAM 725
 #define XQC_TEST_CASE_CLOSE_AFTER_DATA_RECVD 726
+#define XQC_TEST_CASE_SIGTERM_IN_ENGINE_CALL 1719
 
 extern long xqc_random(void);
 extern xqc_usec_t xqc_now();
@@ -209,6 +216,7 @@ int g_spec_url;
 /* 99 pure fin, 7XX for transport, 9XX for QUIC-TLS */
 int g_test_case;
 int g_server_conn_cnt;
+int g_server_accept_cnt;
 xqc_conn_settings_t g_conn_settings;
 int g_ipv6;
 int g_batch = 0;
@@ -770,9 +778,9 @@ xqc_server_h3_ext_datagram_read_callback(xqc_h3_conn_t *conn, const void *data,
     uint64_t timestamp;
 
     if (data_len >= 13) {
-        dgram_type = *(uint8_t *)data;
-        dgram_id = *(uint32_t *)((uint8_t *)data + 1);
-        timestamp = *(uint64_t *)((uint8_t *)data + 5);
+        dgram_type = *(uint8_t*)data;
+        memcpy(&dgram_id, (uint8_t *)data + 1, sizeof(dgram_id));
+        memcpy(&timestamp, (uint8_t *)data + 5, sizeof(timestamp));
 
         if (dgram_type == 0x32) {
             printf("[h3-dgram-benchmark]|dgram_id:%u|time:%" PRIu64 "|\n", dgram_id,
@@ -1066,7 +1074,7 @@ xqc_server_stream_send(xqc_stream_t *stream, void *user_data)
 
         } else {
             if (g_send_body_size_defined) {
-                user_stream->send_body = malloc(g_send_body_size);
+                user_stream->send_body = calloc(1, g_send_body_size);
                 user_stream->send_body_len = g_send_body_size;
 
             } else if (g_read_body) {
@@ -1086,7 +1094,7 @@ xqc_server_stream_send(xqc_stream_t *stream, void *user_data)
                     g_send_body_size = get_random_from_cdf();
                     printf("send_request, size_from_cdf:%d\n", g_send_body_size);
                 }
-                user_stream->send_body = malloc(g_send_body_size);
+                user_stream->send_body = calloc(1, g_send_body_size);
                 user_stream->send_body_len = g_send_body_size;
             }
         }
@@ -1370,6 +1378,47 @@ xqc_server_h3_conn_create_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
     }
 
     /*
+     * RFC 9000 Section 18: a parameter's length must not run past the end of
+     * the transport parameters. These cases end the server's parameters with
+     * a reserved parameter (31 * N + 27): case 764 with a length of exactly
+     * the 2 bytes left, case 765 with an 8-byte length of 2^32 and no value,
+     * which wraps a 32-bit pointer back to where the value would start. The
+     * parameters set here are kept, because XQC_CONN_FLAG_LOCAL_TP_UPDATED
+     * stays clear.
+     */
+    if (g_test_case == 764 || g_test_case == 765) {
+        static const uint8_t exact[] = {0x1b, 0x02, 0xaa, 0xbb};
+        static const uint8_t past_end[] = {
+            0x1b, 0xc0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        };
+
+        xqc_connection_t *conn = xqc_h3_conn_get_xqc_conn(h3_conn);
+        const uint8_t    *extra = past_end;
+        size_t            extra_len = sizeof(past_end);
+        size_t            cap = XQC_MAX_TRANSPORT_PARAM_BUF_LEN;
+
+        uint8_t tp[XQC_MAX_TRANSPORT_PARAM_BUF_LEN + sizeof(past_end)];
+        size_t  tp_len = 0;
+
+        if (g_test_case == 764) {
+            extra = exact;
+            extra_len = sizeof(exact);
+        }
+
+        if (conn != NULL
+            && xqc_conn_encode_local_tp(conn, tp, cap, &tp_len) == XQC_OK)
+        {
+            memcpy(tp + tp_len, extra, extra_len);
+            tp_len += extra_len;
+            if (xqc_tls_update_tp(conn->tls, tp, tp_len) == XQC_OK) {
+                printf("[tp-len-test] appended:%s\n",
+                       (g_test_case == 764) ? "exact" : "past_end");
+            }
+        }
+        fflush(stdout);
+    }
+
+    /*
      * Case 905 schedules its steps in client PTOs. A larger advertised
      * max_ack_delay stretches that PTO so the schedule is not upset by
      * scheduling delays on a loaded host.
@@ -1462,6 +1511,13 @@ xqc_server_h3_conn_close_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
         printf("[h3-control-frame-test]|case:%d|conn_err:%d|\n",
                g_test_case, stats.conn_err);
         fflush(stdout);
+
+    } else if (g_test_case == XQC_TEST_CASE_PATH_RESPONSE_COALESCED
+               || g_test_case == XQC_TEST_CASE_PATH_RESPONSE_BUDGET_DROP)
+    {
+        printf("[path-response-flood]|server_conn_close|case:%d|conn_err:%d|\n",
+               g_test_case, stats.conn_err);
+        fflush(stdout);
     }
 
     printf("[h3-dgram]|recv_dgram_bytes:%zu|sent_dgram_bytes:%zu|lost_dgram_bytes:%zu|"
@@ -1494,16 +1550,6 @@ xqc_server_h3_conn_close_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
         fflush(stdout);
     }
 
-    /*
-     * test 701: after the first connection closes, reduce max_streams_bidi
-     * to exercise client validation under RFC 9000 Section 7.4.1.
-     */
-    if (g_test_case == 701 && g_server_conn_cnt == 1) {
-        g_conn_settings.max_streams_bidi = 1;
-        xqc_server_set_conn_settings(ctx.engine, &g_conn_settings);
-        printf("test_701: reduced max_streams_bidi to 1 for next conn\n");
-    }
-
     if (g_mpshell) {
         event_base_loopbreak(eb);
         printf("xqc_server_h3_conn_close_notify\n");
@@ -1520,6 +1566,12 @@ xqc_server_h3_conn_handshake_finished(xqc_h3_conn_t *h3_conn, void *conn_user_da
     xqc_conn_stats_t stats = xqc_conn_get_stats(ctx.engine, &user_conn->cid);
     printf("0rtt_flag:%d\n", stats.early_data_flag);
     printf("h3_datagram_mss:%zd\n", xqc_h3_ext_datagram_get_mss(h3_conn));
+
+    if (g_test_case == XQC_TEST_CASE_RESUME_WITHOUT_EARLY_DATA) {
+        SSL *ssl = xqc_conn_get_ssl(xqc_h3_conn_get_xqc_conn(h3_conn));
+        printf("session_reused:%d\n", SSL_session_reused(ssl));
+        fflush(stdout);
+    }
 
     if (g_test_case >= XQC_TEST_CASE_RESET_0RTT_DOWNGRADE
         && g_test_case <= XQC_TEST_CASE_RESET_0RTT_ENABLED)
@@ -1727,7 +1779,7 @@ xqc_h3_ext_bytestream_create_callback(xqc_h3_ext_bytestream_t *h3_ext_bs,
     if (user_stream->send_body == NULL) {
         user_stream->send_body_max = MAX_BUF_SIZE;
         user_stream->send_body_len = user_stream->send_body_max;
-        user_stream->send_body = malloc(user_stream->send_body_len);
+        user_stream->send_body = calloc(1, user_stream->send_body_len);
         user_stream->send_offset = 0;
         user_stream->recv_body_len = 0;
         user_stream->recv_fin = 0;
@@ -1979,6 +2031,11 @@ xqc_server_request_send(xqc_h3_request_t *h3_request, user_stream_t *user_stream
         },
     };
 
+    if (g_test_case == XQC_TEST_CASE_SIGTERM_IN_ENGINE_CALL) {
+        /* the SIGTERM of the case runner, in the engine call that answers */
+        raise(SIGTERM);
+    }
+
     send_uppercase = g_test_case == XQC_TEST_CASE_H3_UPPERCASE_RESPONSE
                      && !uppercase_response_sent;
     send_pseudo_header_order =
@@ -2148,7 +2205,7 @@ xqc_server_request_send(xqc_h3_request_t *h3_request, user_stream_t *user_stream
 
         } else {
             if (g_send_body_size_defined) {
-                user_stream->send_body = malloc(g_send_body_size);
+                user_stream->send_body = calloc(1, g_send_body_size);
                 user_stream->send_body_len = g_send_body_size;
 
             } else if (g_read_body) {
@@ -2168,7 +2225,7 @@ xqc_server_request_send(xqc_h3_request_t *h3_request, user_stream_t *user_stream
                     g_send_body_size = get_random_from_cdf();
                     printf("send_request, size_from_cdf:%d\n", g_send_body_size);
                 }
-                user_stream->send_body = malloc(g_send_body_size);
+                user_stream->send_body = calloc(1, g_send_body_size);
                 user_stream->send_body_len = g_send_body_size;
             }
         }
@@ -2742,6 +2799,17 @@ xqc_server_accept(xqc_engine_t *engine, xqc_connection_t *conn, const xqc_cid_t 
                   void *user_data)
 {
     DEBUG;
+    if (g_test_case == XQC_TEST_CASE_RESUME_WITHOUT_EARLY_DATA) {
+        SSL *ssl = xqc_conn_get_ssl(conn);
+#ifdef OPENSSL_IS_BORINGSSL
+        SSL_set_early_data_enabled(ssl, 0);
+#else
+        if (!SSL_set_max_early_data(ssl, 0)) {
+            return -1;
+        }
+#endif
+    }
+
     user_conn_t *user_conn = calloc(1, sizeof(*user_conn));
     xqc_conn_set_transport_user_data(conn, user_conn);
 
@@ -2755,6 +2823,19 @@ xqc_server_accept(xqc_engine_t *engine, xqc_connection_t *conn, const xqc_cid_t 
     printf("-- server_accept user_conn: %p\n", user_conn);
 
     memcpy(&user_conn->cid, cid, sizeof(*cid));
+
+    /*
+     * test 701: reduce max_streams_bidi for the connections after the first
+     * one, to exercise client validation under RFC 9000 Section 7.4.1. The
+     * first connection keeps the limit it was created with. Reduced when it
+     * is accepted, not when it is destroyed: the next client may connect
+     * before this server ends its draining period.
+     */
+    if (g_test_case == 701 && ++g_server_accept_cnt == 1) {
+        g_conn_settings.max_streams_bidi = 1;
+        xqc_server_set_conn_settings(engine, &g_conn_settings);
+        printf("test_701: reduced max_streams_bidi to 1 for next conn\n");
+    }
 
     if (g_test_case == 11) {
         g_test_case = -1;
@@ -2852,6 +2933,16 @@ xqc_server_create_socket(const char *addr, unsigned int port)
         goto err;
     }
 
+    if (port == 0) {
+        if (getsockname(fd, saddr, &ctx.local_addrlen) < 0) {
+            goto err;
+        }
+        printf("bound UDP port %u\n", (unsigned)ntohs(type == AF_INET6
+               ? ((struct sockaddr_in6 *)saddr)->sin6_port
+               : ((struct sockaddr_in *)saddr)->sin_port));
+        fflush(stdout);
+    }
+
     return fd;
 
 err:
@@ -2946,23 +3037,14 @@ void
 xqc_server_write_log(xqc_log_level_t lvl, const void *buf, size_t count,
                      void *engine_user_data)
 {
-    unsigned char log_buf[XQC_MAX_LOG_LEN + 1];
-
-    xqc_server_ctx_t *ctx = (xqc_server_ctx_t *)engine_user_data;
+    xqc_server_ctx_t *ctx = (xqc_server_ctx_t*)engine_user_data;
     if (ctx->log_fd <= 0) {
         printf("xqc_server_write_log fd err\n");
         return;
     }
 
-    int log_len = snprintf(log_buf, XQC_MAX_LOG_LEN + 1, "%s\n", (char *)buf);
-    if (log_len < 0) {
-        printf("xqc_server_write_log err\n");
-        return;
-    }
-
-    int write_len = write(ctx->log_fd, log_buf, log_len);
-    if (write_len < 0) {
-        printf("xqc_server_write_log write failed, errno: %d\n", get_sys_errno());
+    if (xqc_test_log_write(ctx->log_fd, buf, count) != 0) {
+        printf("xqc_server_write_log write failed, errno: %d\n", errno);
     }
 }
 
@@ -2970,24 +3052,7 @@ void
 xqc_server_write_qlog(qlog_event_importance_t imp, const void *buf, size_t count,
                       void *engine_user_data)
 {
-    unsigned char log_buf[XQC_MAX_LOG_LEN + 1];
-
-    xqc_server_ctx_t *ctx = (xqc_server_ctx_t *)engine_user_data;
-    if (ctx->log_fd <= 0) {
-        printf("xqc_server_write_qlog fd err\n");
-        return;
-    }
-
-    int log_len = snprintf(log_buf, XQC_MAX_LOG_LEN + 1, "%s\n", (char *)buf);
-    if (log_len < 0) {
-        printf("xqc_server_write_qlog err\n");
-        return;
-    }
-
-    int write_len = write(ctx->log_fd, log_buf, log_len);
-    if (write_len < 0) {
-        printf("xqc_server_write_log write failed, errno: %d\n", get_sys_errno());
-    }
+    xqc_server_write_log(XQC_LOG_DEBUG, buf, count, engine_user_data);
 }
 
 
@@ -3107,14 +3172,14 @@ xqc_retry_packet_check(xqc_engine_t *engine, xqc_connection_t *conn, const xqc_c
     return XQC_FALSE;
 }
 
+/*
+ * SIGINT and SIGTERM, run by the event loop: main() destroys the engine
+ * once the loop has returned, never in the middle of an engine call
+ */
 void
-stop(int signo)
+stop(evutil_socket_t signo, short what, void *arg)
 {
     event_base_loopbreak(eb);
-    xqc_engine_destroy(ctx.engine);
-    destroy_cdf();
-    fflush(stdout);
-    exit(0);
 }
 
 void
@@ -3133,7 +3198,7 @@ usage(int argc, char *argv[])
 "   -p    Server port.\n"
 "   -e    Echo. Send received body.\n"
 "   -f    Enable FEC on.\n"
-"   -c    Congestion Control Algorithm. r:reno b:bbr c:cubic B:bbr2 bbr+ bbr2+\n"
+"   -c    Congestion Control Algorithm. r:reno b:bbr c:cubic B:bbr2 bbr+ bbr2+ bbr3 bbr3-{delay,startup,up,rapid,delay-rapid,hystart,feedback,resume,ranges,all}(experimental)\n"
 "   -C    Pacing on.\n"
 "   -L    Endless_sending. default is 0(off).\n"
 "   -s    Body size to send.\n"
@@ -3165,10 +3230,7 @@ main(int argc, char *argv[])
     /* line-buffer stdout so runtime markers are flushed promptly for case_test.sh to grep */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
-    signal(SIGINT, stop);
-    signal(SIGTERM, stop);
-
-    g_send_body_size = 1024 * 1024;
+    g_send_body_size = 1024*1024;
     g_send_body_size_defined = 0;
     g_send_body_size_from_cdf = 0;
     cdf_list = NULL;
@@ -3188,6 +3250,9 @@ main(int argc, char *argv[])
     char server_addr[64] = TEST_ADDR;
     int server_port = TEST_PORT;
     char c_cong_ctl = 'b';
+#ifdef XQC_ENABLE_BBR3
+    uint32_t bbr3_options = 0;
+#endif
     char c_log_level = 'd';
     int c_cong_plus = 0;
     uint8_t c_qlog_disable = 0;
@@ -3245,7 +3310,21 @@ main(int argc, char *argv[])
             break;
         case 'c': /* Congestion Control Algorithm. r:reno b:bbr c:cubic B:bbr2 bbr+ bbr2+
                    */
-            c_cong_ctl = optarg[0];
+            if (optarg[0] == '3' || optarg[0] == 'D') {
+                fprintf(stderr, "Unsupported BBR3 option %s\n", optarg);
+                return 1;
+            }
+            c_cong_ctl = strcmp(optarg, "bbr3") == 0 ? '3' : optarg[0];
+#ifdef XQC_ENABLE_BBR3
+            bbr3_options = test_bbr3_options(optarg);
+            if (bbr3_options) {
+                c_cong_ctl = 'D';
+            }
+#endif
+            if (strncmp(optarg, "bbr3", 4) == 0 && c_cong_ctl == 'b') {
+                fprintf(stderr, "Unsupported BBR3 option %s\n", optarg);
+                return 1;
+            }
             if (strncmp("bbr2", optarg, 4) == 0) {
                 c_cong_ctl = 'B';
             }
@@ -3487,6 +3566,12 @@ main(int argc, char *argv[])
     else if (c_cong_ctl == 'c') {
         cong_ctrl = xqc_cubic_cb;
     }
+#ifdef XQC_ENABLE_BBR3
+    else if (c_cong_ctl == '3' || c_cong_ctl == 'D') {
+        cong_flags = bbr3_options;
+        cong_ctrl = xqc_bbr3_cb;
+    }
+#endif
 #ifdef XQC_ENABLE_BBR2
     else if (c_cong_ctl == 'B') {
         cong_ctrl = xqc_bbr2_cb;
@@ -3576,6 +3661,10 @@ main(int argc, char *argv[])
     /* cases 1307-1308: path IDs 0 and 1 only */
     if (g_test_case == 1307 || g_test_case == 1308) {
         conn_settings.init_max_path_id = 1;
+    }
+
+    if (g_test_case == 1386 || g_test_case == 1387) {
+        conn_settings.init_max_path_id = 2;
     }
 
     /* enable_reinjection */
@@ -3670,6 +3759,15 @@ main(int argc, char *argv[])
         conn_settings.receive_timestamps_exponent = 0;
     }
 
+    /*
+     * Shrink the per-connection send queue budget so a PATH_CHALLENGE flood
+     * exhausts it within one burst, which is what makes the drop path in
+     * xqc_write_path_response_frame_to_packet observable.
+     */
+    if (g_test_case == XQC_TEST_CASE_PATH_RESPONSE_BUDGET_DROP) {
+        conn_settings.sndq_packets_used_max = 64;
+    }
+
     /* Set larger blocked buffer limits for QPACK to avoid triggering limits in tests */
     conn_settings.max_blocked_buf_per_stream = 10 * 1024 * 1024;  /* 10 MB per stream */
     conn_settings.max_blocked_buf_per_conn = 50 * 1024 * 1024;    /* 50 MB per connection */
@@ -3682,7 +3780,7 @@ main(int argc, char *argv[])
 
     if (g_test_case == 452) {
         conn_settings.extended_ack_features = 2;
-        /* negotiation fail test, because max_receive_timestamps_per_ack > 63 */
+        /* clamp test: max_receive_timestamps_per_ack > 63 is clamped to 63 */
         conn_settings.max_receive_timestamps_per_ack = 64;
         conn_settings.receive_timestamps_exponent = 0;
     }
@@ -3750,6 +3848,12 @@ main(int argc, char *argv[])
     eb = event_base_new();
     ctx.ev_engine = event_new(eb, -1, 0, xqc_server_engine_callback, &ctx);
 
+    /* SIGINT and SIGTERM leave the event loop through stop() */
+    struct event *ev_sigint = evsignal_new(eb, SIGINT, stop, NULL);
+    struct event *ev_sigterm = evsignal_new(eb, SIGTERM, stop, NULL);
+    event_add(ev_sigint, NULL);
+    event_add(ev_sigterm, NULL);
+
 #if defined(XQC_SUPPORT_SENDMMSG) && !defined(XQC_SYS_WINDOWS)
     if (g_batch) {
         tcbs.write_mmsg = xqc_server_write_mmsg,
@@ -3792,6 +3896,15 @@ main(int argc, char *argv[])
         return -1;
     }
 
+    /*
+     * XQ-02 case 727: budget below the cumulative 3x2000 sparse frames but
+     * above two fully in-flight rounds, delivered via
+     * xqc_server_set_conn_settings; the connection survives only if
+     * RESET_STREAM returns the per-stream budget
+     */
+    if (g_test_case == 727) {
+        conn_settings.max_buffered_stream_frames = 5000;
+    }
     g_conn_settings = conn_settings;
     xqc_server_set_conn_settings(ctx.engine, &conn_settings);
 

@@ -12,9 +12,10 @@
 #include "xqc_configure.h"
 #include "xquic_typedef.h"
 
-#if defined(XQC_SYS_WINDOWS) && !defined(XQC_ON_MINGW)
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
+/* MinGW-w64 has the Windows socket headers, not the POSIX ones */
+#if defined(XQC_SYS_WINDOWS)
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #else
 #  include <sys/socket.h>
 #  include <arpa/inet.h>
@@ -274,9 +275,10 @@ typedef void (*xqc_save_string_pt)(const char *data, size_t data_len,
 /**
  * @brief session ticket callback function
  *
- * session ticket is essential for 0-RTT connections. with the same storage requirements
- * and strategy as token. when initiating a new connection, session ticket is part of
- * xqc_conn_ssl_config_t parameter
+ * session ticket is essential for 0-RTT connections. with the same storage requirements and
+ * strategy as token. when initiating a new connection, session ticket is part of
+ * xqc_conn_ssl_config_t parameter. a ticket that does not allow early data
+ * is delivered too: it resumes the session, without 0-RTT.
  */
 typedef xqc_save_string_pt xqc_save_session_pt;
 
@@ -731,7 +733,8 @@ typedef struct xqc_transport_callbacks_s {
     xqc_save_trans_param_pt save_tp_cb;
 
     /**
-     * tls certificate verify callback. REQUIRED for client
+     * tls certificate verify callback. OPTIONAL for client. Without it, a
+     * certificate chain that fails verification is always rejected
      */
     xqc_cert_verify_pt cert_verify_cb;
 
@@ -961,6 +964,7 @@ typedef enum {
  */
 typedef struct xqc_cc_params_s {
     uint32_t customize_on;
+    /** BBRv3 uses a fixed initial window of 10 x 1200 bytes. */
     uint32_t init_cwnd;
     uint32_t min_cwnd;
     uint32_t expect_bw;
@@ -1094,6 +1098,19 @@ typedef struct xqc_congestion_control_callback_s {
 
 #ifdef XQC_ENABLE_RENO
 XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_cong_ctrl_callback_t xqc_reno_cb;
+#endif
+#ifdef XQC_ENABLE_BBR3
+/* Experimental RTT exits for STARTUP and ProbeBW UP. */
+#define XQC_BBR3_FLAG_DELAY_EXIT 0x100u
+#define XQC_BBR3_FLAG_HYSTART    0x200u
+#define XQC_BBR3_FLAG_FEEDBACK   0x400u
+#define XQC_BBR3_FLAG_PTO_SEED   0x800u
+#define XQC_BBR3_FLAG_RANGES     0x1000u
+/* Independent exits. DELAY_EXIT still enables both. */
+#define XQC_BBR3_FLAG_DELAY_STARTUP 0x2000u
+#define XQC_BBR3_FLAG_DELAY_UP      0x4000u
+#define XQC_BBR3_FLAG_RAPID         0x8000u
+XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_cong_ctrl_callback_t xqc_bbr3_cb;
 #endif
 #ifdef XQC_ENABLE_BBR2
 XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_cong_ctrl_callback_t xqc_bbr2_cb;
@@ -1469,9 +1486,12 @@ typedef struct xqc_conn_ssl_config_s {
 
 typedef struct xqc_linger_s {
     /** close connection after all data sent and acked, default: 0 */
-    uint32_t linger_on;
-    /** 3*PTO if linger_timeout is 0 */
-    xqc_usec_t linger_timeout;
+    uint32_t                    linger_on;
+    /**
+     * the longest wait after xqc_conn_close. If 0, the wait ends after 3*PTO
+     * without an acknowledgment of new packets
+     */
+    xqc_usec_t                  linger_timeout; 
 } xqc_linger_t;
 
 typedef enum {
@@ -1485,6 +1505,8 @@ typedef enum {
     XQC_FEC_02 = 0x02,
 } xqc_fec_version_t;
 
+
+#define XQC_ACK_EXT_FEATURE_BIT_RECV_TS 2
 
 /**
  * @brief structures of connection settings
@@ -1752,10 +1774,20 @@ typedef struct xqc_conn_settings_s {
      * 0: (default) connection level
      * 1: stream level, only be applied to MOQ
      */
-    xqc_fec_level_e fec_level;
-    uint64_t extended_ack_features;
-    uint64_t max_receive_timestamps_per_ack;
-    uint64_t receive_timestamps_exponent;
+    xqc_fec_level_e             fec_level;
+    /**
+     * Set XQC_ACK_EXT_FEATURE_BIT_RECV_TS to enable receive timestamps.
+     * Prefer draft-ietf-quic-receive-ts-04, with ACK_EXTENDED fallback
+     * for legacy single-path peers. Disabled by default.
+     */
+    uint64_t                    extended_ack_features;
+    /**
+     * Maximum timestamps to receive per ACK. Clamped to 63. Zero allows
+     * sending reports to a requesting peer without receiving reports.
+     */
+    uint64_t                    max_receive_timestamps_per_ack;
+    /** Requested timestamp granularity in 2^exponent us (0..20). */
+    uint64_t                    receive_timestamps_exponent;
 
     uint8_t disable_pn_skipping;
 
@@ -1972,6 +2004,17 @@ typedef struct xqc_conn_settings_s {
      * built against the previous header.
      */
     size_t                      max_body_buf_per_stream;
+
+    /**
+     * Maximum number of buffered STREAM frame nodes across all application
+     * streams on this connection (RFC 9000 Section 21.7). The count includes
+     * out-of-order frames and in-order frames awaiting application reads;
+     * a frame past the limit closes the connection. The connection receive
+     * window is limited to 512 bytes per node (32 MiB at the default), which
+     * contiguous data fills with about half this many nodes.
+     * A value of 0 uses the engine default (initially 65536 nodes).
+     */
+    uint64_t                    max_buffered_stream_frames;
 } xqc_conn_settings_t;
 
 
@@ -2139,8 +2182,12 @@ xqc_engine_t *xqc_engine_create(xqc_engine_type_t engine_type,
 
 /**
  * @brief destroy engine. this is called after all connections are destroyed \n
- * NOTICE: MUST NOT be called in any xquic callback functions, for this function will
- * destroy engine immediately, result in segmentation fault.
+ * NOTICE: MUST NOT be called in any xquic callback functions, for this function will destroy engine
+ * immediately, result in segmentation fault. For the same reason it MUST NOT be
+ * called from a signal handler: a signal can interrupt xquic at any point, and
+ * xquic is not async-signal-safe. Let the handler only wake the event loop in
+ * an async-signal-safe way (a self-pipe, or libevent's signal events), and
+ * destroy the engine once the loop has returned.
  */
 XQC_EXPORT_PUBLIC_API
 void xqc_engine_destroy(xqc_engine_t *engine);
@@ -2434,14 +2481,17 @@ void xqc_conn_unset_pkt_filter_callback(xqc_connection_t *conn);
 
 
 /**
- * @brief get public local transport settings.
+ * @brief get public local transport settings: the local
+ * max_datagram_frame_size and the connection's datagram_redundancy, or all
+ * zero when conn is NULL.
  */
 XQC_EXPORT_PUBLIC_API
 xqc_conn_public_local_trans_settings_t
 xqc_conn_get_public_local_trans_settings(xqc_connection_t *conn);
 
 /**
- * @brief set public local transport settings
+ * @brief set public local transport settings. Only max_datagram_frame_size
+ * is applied.
  */
 XQC_EXPORT_PUBLIC_API
 void xqc_conn_set_public_local_trans_settings(

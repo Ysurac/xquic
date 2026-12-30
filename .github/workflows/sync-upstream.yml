@@ -33,7 +33,7 @@ jobs:
 
       - name: Checkout fork main
         if: steps.parity.outputs.skip != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: main
           fetch-depth: 0
@@ -43,11 +43,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Equivalent to clicking "Sync fork" in the GitHub UI.
-          # The next step still reports the gap if this fails (e.g. non-fast-forward).
-          resp=$(gh api -X POST "repos/${{ github.repository }}/merge-upstream" \
-            -f branch=main 2>&1) || true
-          echo "$resp"
+          # Equivalent to clicking "Sync fork" in the GitHub UI. Fails the run when
+          # GitHub refuses; nothing later would report it. GITHUB_TOKEN may not
+          # write .github/workflows/, so when upstream changes a workflow, press
+          # "Sync fork" in the web UI instead.
+          gh api -X POST "repos/${{ github.repository }}/merge-upstream" -f branch=main
 
       - name: Check whether main has commits not in mqvpn-dev
         if: steps.parity.outputs.skip != 'true'

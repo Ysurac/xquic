@@ -27,8 +27,12 @@
 
 #define XQC_kInitialRtt_us                  250000
 
-/* 2^n */
-#define xqc_send_ctl_pow(n)                 (1 << n)
+/*
+ * 2^n for the PTO backoff, n capped at 16 like the backoff itself:
+ * pto_count has no upper bound and 1 << n is undefined from n = 31.
+ */
+#define XQC_PTO_BACKOFF_MAX_EXP 16
+#define xqc_send_ctl_pow(n) (1 << xqc_min((n), XQC_PTO_BACKOFF_MAX_EXP))
 #define xqc_send_ctl_pow_x(x, n)            (fabs(x - 2) < 1e-7) ? xqc_send_ctl_pow(n) : pow(x, n)
 
 
@@ -256,6 +260,19 @@ xqc_send_ctl_get_effective_pto_count(xqc_send_ctl_t *send_ctl)
     return xqc_send_ctl_count_hidden_ptos(send_ctl);
 }
 
+/*
+ * The PTO of xqc_send_ctl_calc_pto() on a path without RTT sample, whose
+ * smoothed_rtt is the initial RTT and rttvar half of it (RFC 9002 Section
+ * 6.2.2): the PTO of a new path.
+ */
+static inline xqc_usec_t
+xqc_send_ctl_calc_initial_pto(xqc_connection_t *conn)
+{
+    xqc_usec_t initial_rtt = conn->conn_settings.initial_rtt;
+
+    return initial_rtt + xqc_max(4 * (initial_rtt / 2), XQC_kGranularity * 1000)
+           + conn->remote_settings.max_ack_delay * 1000;
+}
 
 void xqc_send_ctl_on_dgram_dropped(xqc_connection_t *conn, xqc_packet_out_t *po);
 

@@ -7,6 +7,9 @@
 #include "src/transport/xqc_send_ctl.h"
 #include "src/transport/xqc_packet_out.h"
 #include "src/transport/xqc_packet.h"
+#ifdef XQC_ENABLE_BBR3
+#include "src/congestion_control/xqc_bbr3.h"
+#endif
 
 
 void xqc_init_sample_before_ack(xqc_sample_t *sampler)
@@ -61,7 +64,14 @@ xqc_generate_sample(xqc_sample_t *sampler, xqc_send_ctl_t *send_ctl,
      * measuring the delivery rate during loss recovery is crucial
      * for connections suffer heavy or prolonged losses.
      */
-    if (sampler->interval < send_ctl->ctl_minrtt) {
+    uint64_t min_interval = send_ctl->ctl_minrtt;
+#ifdef XQC_ENABLE_BBR3
+    /* Cross-path ACKs can deliver data before the first local RTT. */
+    if (xqc_bbr3_active(send_ctl) && !send_ctl->ctl_first_rtt_sample_time) {
+        min_interval = 1;
+    }
+#endif
+    if (sampler->interval < min_interval) {
         sampler->interval = 0;
         return XQC_RATE_SAMPLE_INTERVAL_TOO_SAMLL;
     }
@@ -97,9 +107,24 @@ xqc_update_sample(xqc_sample_t *sampler, xqc_packet_out_t *packet,
     /* Update info using the newest packet: */
     /* if it's the ACKs from the first RTT round, we use the sample anyway */
 
-    if ((sampler->prior_delivered == 0)
-        || (packet->po_delivered > sampler->prior_delivered)) 
-    {
+    int newest = sampler->prior_delivered == 0
+                 || packet->po_delivered > sampler->prior_delivered;
+#ifdef XQC_ENABLE_BBR3
+    int bbr3 = xqc_bbr3_active(send_ctl);
+    if (bbr3) {
+        /* Draft-07 §4.1.2.3 IsNewestPacket, including batched sends. */
+        xqc_bbr3_t *b = send_ctl->ctl_cong;
+        newest = !sampler->prior_time
+                 || packet->po_sent_time > sampler->po_sent_time
+                 || (packet->po_sent_time == sampler->po_sent_time
+                     && packet->po_pkt.pkt_num > b->last_acked_packet_id);
+        if (newest) {
+            b->last_acked_packet_id = packet->po_pkt.pkt_num;
+            b->prior_lost = packet->po_bbr3_lost_bytes;
+        }
+    }
+#endif
+    if (newest) {
         sampler->prior_lost = packet->po_lost;
         sampler->tx_in_flight = packet->po_tx_in_flight;
         sampler->prior_delivered = packet->po_delivered;
@@ -131,7 +156,12 @@ xqc_update_sample(xqc_sample_t *sampler, xqc_packet_out_t *packet,
             send_ctl->ctl_delivered);
     
     /* always keep it updated with the largest acked packet */
-    sampler->po_sent_time = packet->po_sent_time; 
+#ifdef XQC_ENABLE_BBR3
+    if (!bbr3 || newest)
+#endif
+    {
+        sampler->po_sent_time = packet->po_sent_time;
+    }
     xqc_log(send_ctl->ctl_conn->log, XQC_LOG_DEBUG, 
             "|sampler_sent_time_update:%ui|", sampler->po_sent_time);
     /* 
@@ -188,7 +218,8 @@ xqc_sample_check_app_limited(xqc_sample_t *sampler, xqc_send_ctl_t *send_ctl, xq
                 "applimit:%ui|", send_ctl->ctl_path->path_id,
                 send_ctl->ctl_app_limited);
         if (send_ctl->ctl_app_limited > 0) {
-            xqc_log_event(send_ctl->ctl_conn->log, REC_CONGESTION_STATE_UPDATED, "application_limit");
+            xqc_log_event(send_ctl->ctl_conn->log, REC_CONGESTION_STATE_UPDATED,
+                          send_ctl, "application_limit");
         }
         return XQC_TRUE;
     }
@@ -233,7 +264,7 @@ xqc_sample_check_app_limited_after_send(xqc_send_ctl_t *send_ctl)
     if (!was_limited) {
         xqc_log(conn->log, XQC_LOG_DEBUG, "|path:%ui|applimit:%ui|",
                 send_ctl->ctl_path->path_id, send_ctl->ctl_app_limited);
-        xqc_log_event(conn->log, REC_CONGESTION_STATE_UPDATED,
+        xqc_log_event(conn->log, REC_CONGESTION_STATE_UPDATED, send_ctl,
                       "application_limit");
     }
 }

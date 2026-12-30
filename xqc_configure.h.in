@@ -2,6 +2,7 @@
 #define xquic_VERSION_MAJOR @xquic_VERSION_MAJOR@
 #define xquic_VERSION_MINOR @xquic_VERSION_MINOR@
 
+#cmakedefine XQC_ENABLE_BBR3
 #cmakedefine XQC_ENABLE_BBR2
 #cmakedefine XQC_ENABLE_RENO
 #cmakedefine XQC_ENABLE_COPA

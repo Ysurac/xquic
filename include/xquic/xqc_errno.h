@@ -175,17 +175,17 @@ typedef enum {
     /** RFC 9001 Section 6.6: AEAD confidentiality or integrity limit */
     XQC_EAEAD_LIMIT                     = 644,
 
-    XQC_EMP_NOT_SUPPORT_MP = 650,   /**< Multipath - don't support multipath */
-    XQC_EMP_NO_AVAIL_PATH_ID = 651, /**< Multipath - no available path id */
-    XQC_EMP_CREATE_PATH = 652,      /**< Multipath - create path error */
-    XQC_EMP_PATH_NOT_FOUND = 653,   /**< Multipath - can't find path in paths_list */
-    XQC_EMP_PATH_STATE_ERROR = 654, /**< Multipath - abnormal path status */
-    XQC_EMP_SCHEDULE_PATH = 655,    /**< Multipath - fail to schedule path for sending */
-    XQC_EMP_NO_ACTIVE_PATH = 656,   /**< Multipath - no another active path */
-    XQC_EMP_INVALID_MP_VERTION =
-        657, /**< Multipath - the multipath version value is invalid */
-    XQC_EMP_NO_AVAILABLE_CID_FOR_PATH =
-        658, /**< Multipath - there's no available unused cid for this path */
+    XQC_EEXPIRED                        = 645,      /**< delivery expired */
+
+    XQC_EMP_NOT_SUPPORT_MP              = 650,      /**< Multipath - don't support multipath */
+    XQC_EMP_NO_AVAIL_PATH_ID            = 651,      /**< Multipath - no available path id */
+    XQC_EMP_CREATE_PATH                 = 652,      /**< Multipath - create path error */
+    XQC_EMP_PATH_NOT_FOUND              = 653,      /**< Multipath - can't find path in paths_list */
+    XQC_EMP_PATH_STATE_ERROR            = 654,      /**< Multipath - abnormal path status */
+    XQC_EMP_SCHEDULE_PATH               = 655,      /**< Multipath - fail to schedule path for sending */
+    XQC_EMP_NO_ACTIVE_PATH              = 656,      /**< Multipath - no another active path */
+    XQC_EMP_INVALID_MP_VERTION          = 657,      /**< Multipath - the multipath version value is invalid */
+    XQC_EMP_NO_AVAILABLE_CID_FOR_PATH   = 658,      /**< Multipath - there's no available unused cid for this path */
 
     XQC_EFEC_NOT_SUPPORT_FEC = 660, /**< FEC - fec not supported */
     XQC_EFEC_SCHEME_ERROR = 661,    /**< FEC - no available scheme */
