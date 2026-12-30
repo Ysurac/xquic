@@ -85,6 +85,7 @@ xqc_send_queue_pre_destroy_packets_list(xqc_send_queue_t *send_queue, xqc_list_h
         packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
         xqc_list_del_init(pos);
         xqc_list_add_tail(pos, &send_queue->sndq_free_packets);
+        packet_out->po_flag |= XQC_POF_FREED;
     }
 }
 

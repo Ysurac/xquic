@@ -945,6 +945,60 @@ xqc_test_pmtud_unneeded_rest_keeps_packet_count(void)
     xqc_engine_destroy(conn->engine);
 }
 
+/* a STREAM packet built at the size that failed and still queued for
+ * sending when the black hole is found: its data goes into packets of the
+ * new size, sent first, and the packet leaves the send queue instead of
+ * being scheduled later at its old size, against the congestion window,
+ * only to be cancelled */
+void
+xqc_test_pmtud_blackhole_frees_unsent_oversize_packet(void)
+{
+    xqc_connection_t *conn = xqc_test_pmtud_conn(PMTUD_BASE, 1400);
+    CU_ASSERT_FATAL(conn != NULL);
+    xqc_send_queue_t *sq = conn->conn_send_queue;
+    xqc_stream_t *stream = xqc_create_stream_with_conn(conn,
+        XQC_UNDEFINE_STREAM_ID, XQC_CLI_BID, NULL, NULL);
+    CU_ASSERT_FATAL(stream != NULL);
+
+    unsigned char data[1350];
+    memset(data, 'u', sizeof(data));
+    xqc_packet_out_t *po = xqc_packet_out_get(sq);
+    CU_ASSERT_FATAL(po != NULL);
+    CU_ASSERT_FATAL(po->po_buf_size == 1400);
+    po->po_pkt.pkt_type = XQC_PTYPE_SHORT_HEADER;
+    po->po_pkt.pkt_pns = XQC_PNS_APP_DATA;
+    size_t written = 0;
+    int n = xqc_gen_stream_frame(po, stream->stream_id, 0, 0, data,
+                                 sizeof(data), &written);
+    CU_ASSERT_FATAL(n > 0 && written == sizeof(data));
+    po->po_used_size += n;
+    xqc_conn_increase_unacked_stream_ref(conn, po);
+    xqc_send_queue_insert_send(po, &sq->sndq_send_packets, sq);
+
+    xqc_conn_pmtud_on_blackhole(conn, conn->conn_initial_path, "test");
+    CU_ASSERT_FATAL(conn->pkt_out_size < 1400);
+
+    xqc_list_head_t *pos;
+    xqc_list_for_each(pos, &sq->sndq_send_packets) {
+        xqc_packet_out_t *queued = xqc_list_entry(pos, xqc_packet_out_t,
+                                                  po_list);
+        CU_ASSERT(queued->po_used_size <= conn->pkt_out_size);
+        CU_ASSERT(!queued->po_acked);
+    }
+
+    size_t total = 0;
+    xqc_list_for_each(pos, &sq->sndq_lost_packets) {
+        xqc_packet_out_t *npo = xqc_list_entry(pos, xqc_packet_out_t, po_list);
+        CU_ASSERT(npo->po_used_size <= conn->pkt_out_size);
+        if (npo->po_stream_frames[0].ps_is_used) {
+            total += npo->po_stream_frames[0].ps_length;
+        }
+    }
+    CU_ASSERT_EQUAL(total, sizeof(data));
+
+    xqc_engine_destroy(conn->engine);
+}
+
 /* a black hole on a path larger than the connection size, which a smaller
  * path holds: the search stays below the size that failed, the next probe
  * included */

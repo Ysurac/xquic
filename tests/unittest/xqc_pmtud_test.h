@@ -37,6 +37,7 @@ void xqc_test_pmtud_control_frame_not_added_to_datagram(void);
 void xqc_test_pmtud_off_control_frame_shares_datagram(void);
 void xqc_test_pmtud_split_skips_reset_stream(void);
 void xqc_test_pmtud_unneeded_rest_keeps_packet_count(void);
+void xqc_test_pmtud_blackhole_frees_unsent_oversize_packet(void);
 void xqc_test_pmtud_blackhole_above_conn_size_clamps_probe(void);
 void xqc_test_pmtud_validating_path_not_in_mss(void);
 void xqc_test_pmtud_active_path_in_mss(void);
