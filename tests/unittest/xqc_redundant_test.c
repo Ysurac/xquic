@@ -51,6 +51,7 @@ static const xqc_cong_ctrl_callback_t REDUNDANT_MOCK_CC = {
 /* ───────────────────────── fixture ───────────────────────── */
 
 #define REDUNDANT_TEST_MAX_PATHS 4
+#define REDUNDANT_TEST_MAX_PACKETS 4
 
 typedef struct {
     xqc_connection_t       conn;
@@ -65,6 +66,10 @@ typedef struct {
 
     /* scheduler state — opaque heap blob sized by xqc_scheduler_size */
     void                   *scheduler;
+
+    /* the packets the tests make, freed with the replicas at teardown */
+    xqc_packet_out_t       *packets[REDUNDANT_TEST_MAX_PACKETS];
+    int                     n_packets;
 } redundant_test_fixture_t;
 
 static void
@@ -89,8 +94,34 @@ redundant_test_setup(redundant_test_fixture_t *f)
 }
 
 static void
+redundant_test_free_list(xqc_list_head_t *head)
+{
+    xqc_list_head_t *pos, *next;
+    xqc_list_for_each_safe(pos, next, head) {
+        xqc_list_del_init(pos);
+        xqc_packet_out_destroy(xqc_list_entry(pos, xqc_packet_out_t, po_list));
+    }
+}
+
+static void
 redundant_test_teardown(redundant_test_fixture_t *f)
 {
+    /* the replicas that the scheduler queued, then the packets made below */
+    for (int i = 0; i < f->n_paths_owned; i++) {
+        xqc_list_head_t *buf = f->paths[i].path_schedule_buf;
+
+        redundant_test_free_list(&buf[XQC_SEND_TYPE_NORMAL]);
+        redundant_test_free_list(&buf[XQC_SEND_TYPE_NORMAL_HIGH_PRI]);
+        redundant_test_free_list(&buf[XQC_SEND_TYPE_RETRANS]);
+        redundant_test_free_list(&buf[XQC_SEND_TYPE_PTO_PROBE]);
+    }
+    redundant_test_free_list(&f->send_queue.sndq_send_packets);
+    redundant_test_free_list(&f->send_queue.sndq_free_packets);
+    for (int i = 0; i < f->n_packets; i++) {
+        xqc_packet_out_destroy(f->packets[i]);
+    }
+    f->n_packets = 0;
+
     if (f->scheduler) {
         free(f->scheduler);
         f->scheduler = NULL;
@@ -150,8 +181,10 @@ redundant_test_add_path(redundant_test_fixture_t *f, uint64_t path_id,
 static xqc_packet_out_t *
 redundant_test_make_packet_out(redundant_test_fixture_t *f, uint32_t used_size)
 {
+    CU_ASSERT_FATAL(f->n_packets < REDUNDANT_TEST_MAX_PACKETS);
     xqc_packet_out_t *po = xqc_packet_out_get(&f->send_queue);
     CU_ASSERT_PTR_NOT_NULL_FATAL(po);
+    f->packets[f->n_packets++] = po;
 
     po->po_frame_types = XQC_FRAME_BIT_DATAGRAM;  /* ack-eliciting, drives the cwnd check */
     po->po_used_size   = used_size;
