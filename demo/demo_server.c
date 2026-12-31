@@ -497,6 +497,7 @@ xqc_demo_svr_hq_conn_close_notify(xqc_hq_conn_t *conn, const xqc_cid_t *cid, voi
 
     xqc_demo_svr_user_conn_t *user_conn = (xqc_demo_svr_user_conn_t*)conn_user_data;
     xqc_conn_stats_t stats = xqc_conn_get_stats(user_conn->ctx->engine, cid);
+    free(stats.paths_info);      /* caller-owned, unused here */
     printf("send_count:%u, lost_count:%u, tlp_count:%u, recv_count:%u, srtt:%"PRIu64" "
             "early_data_flag:%d, conn_err:%d, ack_info:%s, path_info:%s\n", stats.send_count,
             stats.lost_count, stats.tlp_count, stats.recv_count, stats.srtt,
@@ -756,6 +757,7 @@ xqc_demo_svr_h3_conn_close_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
     DEBUG;
     xqc_demo_svr_user_conn_t *user_conn = (xqc_demo_svr_user_conn_t*)conn_user_data;
     xqc_conn_stats_t stats = xqc_conn_get_stats(user_conn->ctx->engine, cid);
+    free(stats.paths_info);      /* caller-owned, unused here */
     printf("send_count:%u, lost_count:%u, tlp_count:%u, recv_count:%u, srtt:%"PRIu64" "
             "early_data_flag:%d, conn_err:%d, ack_info:%s, path_info:%s\n", stats.send_count,
             stats.lost_count, stats.tlp_count, stats.recv_count, stats.srtt,
@@ -773,6 +775,7 @@ xqc_demo_svr_h3_conn_handshake_finished(xqc_h3_conn_t *h3_conn, void *conn_user_
     DEBUG;
     xqc_demo_svr_user_conn_t *user_conn = (xqc_demo_svr_user_conn_t *)conn_user_data;
     xqc_conn_stats_t stats = xqc_conn_get_stats(user_conn->ctx->engine, &user_conn->cid);
+    free(stats.paths_info);      /* caller-owned, unused here */
 }
 
 
