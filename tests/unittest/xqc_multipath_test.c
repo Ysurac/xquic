@@ -20,6 +20,8 @@
 
 /* the highest path ID of the test connection */
 #define XQC_TEST_MP_MAX_PATH_ID 1
+/* the path ID of a client that has replaced its second path nine times */
+#define XQC_TEST_MP_HIGH_PATH_ID 10
 /* the active_connection_id_limit of the connection IDs of path 1 */
 #define XQC_TEST_MP_CID_LIMIT 8
 /* when an idle connection is due: its idle timeout, far away */
@@ -261,11 +263,12 @@ xqc_test_multipath_arm_round_end(xqc_connection_t          *conn,
 }
 
 /*
- * A client connected to a server in memory, multipath negotiated, whose
- * scheduler makes the armed mark at the end of a round.
+ * A client connected to a server in memory, multipath negotiated with path
+ * IDs up to max_path_id, whose scheduler makes the armed mark at the end of
+ * a round.
  */
 static xqc_test_pair_t *
-xqc_test_multipath_pair(void)
+xqc_test_multipath_pair_up_to(uint64_t max_path_id)
 {
     xqc_conn_settings_t settings;
     xqc_test_pair_t    *pair;
@@ -274,7 +277,7 @@ xqc_test_multipath_pair(void)
     settings.proto_version = XQC_VERSION_V1;
     settings.enable_multipath = 1;
     settings.multipath_version = XQC_MULTIPATH_10;
-    settings.init_max_path_id = XQC_TEST_MP_MAX_PATH_ID;
+    settings.init_max_path_id = max_path_id;
     /* no acknowledgment waits for a timer: those of the pair never fire */
     settings.ack_frequency = 1;
     settings.scheduler_callback = xqc_minrtt_scheduler_cb;
@@ -287,6 +290,12 @@ xqc_test_multipath_pair(void)
                     && pair->server.conn->enable_multipath
                            == XQC_CONN_MP_ENABLED);
     return pair;
+}
+
+static xqc_test_pair_t *
+xqc_test_multipath_pair(void)
+{
+    return xqc_test_multipath_pair_up_to(XQC_TEST_MP_MAX_PATH_ID);
 }
 
 /*
@@ -403,7 +412,7 @@ xqc_test_multipath_mark_in_destroy_refused(void)
 }
 
 /*
- * Path 1 of the test pair, which the client creates and both sides
+ * A second path of the test pair, which the client creates and both sides
  * validate: the client has two active paths.
  */
 static uint64_t
@@ -777,5 +786,39 @@ xqc_test_multipath_ping_at_round_end_conn_closing(void)
     CU_ASSERT(!(conn->conn_flag & XQC_CONN_FLAG_NEED_RUN));
 
     xqc_test_mp_round_end_conn = NULL;
+    xqc_test_pair_destroy(pair);
+}
+
+/*
+ * Path IDs are not used again, so a client that replaces a path again and
+ * again gets high ones. A PING that only such a path carries is
+ * acknowledged like any other.
+ */
+void
+xqc_test_multipath_high_path_id_acked(void)
+{
+    xqc_test_pair_t *pair
+        = xqc_test_multipath_pair_up_to(XQC_TEST_MP_HIGH_PATH_ID);
+    xqc_connection_t *conn = pair->client.conn;
+    const xqc_cid_t  *cid = &conn->scid_set.user_scid;
+    xqc_path_ctx_t   *path;
+    uint64_t          path_id = xqc_test_multipath_pair_add_path(pair);
+
+    while (path_id < XQC_TEST_MP_HIGH_PATH_ID) {
+        CU_ASSERT_FATAL(xqc_conn_close_path(pair->client.engine, cid, path_id)
+                        == XQC_OK);
+        xqc_test_pair_exchange(pair);
+        path_id = xqc_test_multipath_pair_add_path(pair);
+    }
+
+    path = xqc_conn_find_path_by_path_id(conn, path_id);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT(path->path_send_ctl->ctl_bytes_in_flight == 0);
+    CU_ASSERT(xqc_path_standby_probe(path) == XQC_OK);
+    CU_ASSERT(xqc_conn_continue_send(pair->client.engine, cid) == XQC_OK);
+    CU_ASSERT(path->path_send_ctl->ctl_bytes_in_flight > 0);
+    xqc_test_pair_exchange(pair);
+    CU_ASSERT(path->path_send_ctl->ctl_bytes_in_flight == 0);
+
     xqc_test_pair_destroy(pair);
 }

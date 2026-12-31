@@ -462,7 +462,6 @@ xqc_write_ack_to_one_packet(xqc_connection_t *conn, xqc_packet_out_t *packet_out
         conn->conn_flag &= ~XQC_CONN_FLAG_ACK_HAS_GAP;
     }
     path->path_flag &= ~(XQC_PATH_FLAG_SHOULD_ACK_INIT << pns);
-    conn->ack_flag &= ~(1 << (pns + path->path_id * XQC_PNS_N));
 
     path->path_send_ctl->ctl_ack_sent_cnt++;
 
@@ -1933,7 +1932,6 @@ xqc_write_ack_mp_to_one_packet(xqc_connection_t *conn, xqc_path_ctx_t *path,
         conn->conn_flag &= ~XQC_CONN_FLAG_ACK_HAS_GAP;
     }
     path->path_flag &= ~(XQC_PATH_FLAG_SHOULD_ACK_INIT << pns);
-    conn->ack_flag &= ~(1 << (pns + path->path_id * XQC_PNS_N));
 
     path->path_send_ctl->ctl_ack_sent_cnt++;
 
@@ -2289,7 +2287,6 @@ xqc_write_ack_ext_to_one_packet(xqc_connection_t *conn, xqc_packet_out_t *packet
         conn->conn_flag &= ~XQC_CONN_FLAG_ACK_HAS_GAP;
     }
     path->path_flag &= ~(XQC_PATH_FLAG_SHOULD_ACK_INIT << pns);
-    conn->ack_flag &= ~(1 << (pns + path->path_id * XQC_PNS_N));
 
     path->path_send_ctl->ctl_ack_sent_cnt++;
 

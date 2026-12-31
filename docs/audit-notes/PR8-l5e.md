@@ -1,7 +1,7 @@
 # PR8 / L5e audit memo
 
 > **Verified against:** `mp0rta/xquic` branch `feat/mp21/L5e-paths-blocked`,
-> 4 commits on top of `db887c1`. Re-audit needed if `ack_flag` plumbing,
+> 4 commits on top of `db887c1`. Re-audit needed if `path_flag` plumbing,
 > `xqc_write_ack_or_mp_ack_or_ext_ack_to_packets`, or the PATHS_BLOCKED
 > rate-limit (`paths_blocked_last_sent_us`) lifecycle change.
 
@@ -38,7 +38,7 @@ Path traversed by received-but-unacked 0-RTT:
 
 1. 0-RTT decrypts into `XQC_PNS_APP_DATA` (no separate 0-RTT recv record);
    initial path is path_id 0 (`xqc_conn.c:874`, `xqc_multipath.c:362`).
-2. `xqc_recv_record.c:289` sets the path-0 APP_DATA bit in `conn->ack_flag`.
+2. `xqc_maybe_should_ack` sets path 0's APP_DATA SHOULD_ACK bit in `path_flag`.
 3. Engine loop (`xqc_engine.c:770`) calls
    `xqc_write_ack_or_mp_ack_or_ext_ack_to_packets`.
 4. Writer iterates `conn_paths_list`, gates on path_state ∈
@@ -58,7 +58,7 @@ No PR8 code change needed for G-N6.
 |---|---|---|---|---|
 | G-P16 trigger granularity | §3.2.1 ¶7 | `src/transport/xqc_multipath.c:` (PATHS_BLOCKED trigger site) | Spec says "SHOULD send PATHS_BLOCKED when peer's `max_paths` limits new path creation". We trigger on `xqc_conn_create_path` failure when the cause is local-side `local_max_path_id` exhaustion vs. transport TP `initial_max_path_id`. Distinguishing the two failure modes is necessary so we don't spam PATHS_BLOCKED when the cap is our own. Resolved by checking `path_id > peer_max_path_id` at the trigger site. | recorded |
 | G-P16 rate-limit choice (1 PTO) | §4.7 ¶14 | `src/transport/xqc_conn.h` (new `paths_blocked_last_sent_us`) | Spec gives no upper-bound cadence for PATHS_BLOCKED retransmit; §4.7 ¶14 says retransmit is MAY when still blocked. We chose 1×PTO (using `xqc_send_ctl_calc_pto(conn_initial_path)`) as the floor — matches the same throttle xquic uses for MAX_PATH_ID and PATH_CHALLENGE retry. Single PTO is conservative; if logs show flapping, may extend to N×PTO in PR9. | recorded |
-| G-N6 re-audit correction of PR7 claim | §2.3 SHOULD | `src/transport/xqc_engine.c:770` | PR7 audit memo cited engine.c:770 as proof G-N6 was VERIFY-CLEAN, but that's only the call site. Forensic trace (above) now provides the full path including recv_record insert, ack_flag bit positioning, multipath gate, and frame-type selection. Verdict unchanged (CLEAN) but rationale is now actually documented. | corrected |
+| G-N6 re-audit correction of PR7 claim | §2.3 SHOULD | `src/transport/xqc_engine.c:770` | PR7 audit memo cited engine.c:770 as proof G-N6 was VERIFY-CLEAN, but that's only the call site. Forensic trace (above) now provides the full path including recv_record insert, path_flag bit positioning, multipath gate, and frame-type selection. Verdict unchanged (CLEAN) but rationale is now actually documented. | corrected |
 
 ## Deferred to PR9+
 
