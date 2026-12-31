@@ -3,9 +3,9 @@ name: Build
 on:
   workflow_dispatch:
   push:
-    branches: [ main, mqvpn-main, mqvpn-dev ]
+    branches: [ main, mqvpn-main, mqvpn-dev, mqvpn-omr-main ]
   pull_request:
-    branches: [ mqvpn-main, mqvpn-dev ]
+    branches: [ mqvpn-main, mqvpn-dev, mqvpn-omr-main ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
